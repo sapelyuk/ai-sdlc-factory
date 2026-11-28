@@ -18,6 +18,12 @@ type Config struct {
 	// DatabaseURL connects to PostgreSQL for the audit log (issue #14).
 	DatabaseURL string
 
+	// NATSURL is the NATS client URL of the JetStream event bus (issue #169).
+	// An empty value disables run event publishing (the worker uses a no-op
+	// publisher); a non-empty value that cannot be reached is logged and also
+	// falls back to the no-op publisher so the worker still starts.
+	NATSURL string
+
 	// LLMGatewayURL is the base URL of the LLM Gateway service.
 	LLMGatewayURL string
 
@@ -60,6 +66,7 @@ func Load() (*Config, error) {
 		TemporalHost:      env("TEMPORAL_HOST", "temporal:7233"),
 		TaskQueue:         env("AI_TEMPORAL_TASK_QUEUE", "ai-sdlc-factory"),
 		DatabaseURL:       env("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/ai_sdlc_factory?sslmode=disable"),
+		NATSURL:           env("AI_NATS_URL", "nats://localhost:4222"),
 		LLMGatewayURL:     env("LLM_GATEWAY_URL", "http://gateway-llm:8040"),
 		ToolGatewayURL:    env("TOOL_GATEWAY_URL", "http://tool-gateway:8030"),
 		SemanticURL:       env("SEMANTIC_URL", "http://semantic:8010"),

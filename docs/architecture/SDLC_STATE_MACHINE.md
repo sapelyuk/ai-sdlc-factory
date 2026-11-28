@@ -150,10 +150,32 @@ The idempotency cache (ADR-026) supports circuit-breaker recovery: when a transi
 
 Each Run pins: `role_versions[]`, `team_version`, `process_version`, `model_profiles[]`, `knowledge_snapshot_id`, `slp_version`, `slpr_version`, `am_version`.
 
+## 10. Persistence
+
+The state machine is persisted in `runs.status` with a single writer
+(`RunWorkflow`, ADR-027). A transition is a guarded
+`UPDATE runs SET status = $to WHERE id = $1 AND status = $from`: a zero-row
+result is a conflict, the workflow re-reads the run and re-evaluates instead of
+retrying the same write.
+
+- `runs.outcome` (`running`, `succeeded`, `failed`, `cancelled`) records how the
+  run ended and is separate from `runs.status`; the 15-state CHECK is not
+  extended.
+- Every accepted transition appends an `audit_log` row with action
+  `run_status_changed` and details `{run_id, stage_run_id, from, to, actor,
+  gate, reason}`, and publishes `RUN_EVENT_TYPE_STAGE_TRANSITION` to the
+  `AI_SDLC_FACTORY_RUN_EVENTS` JetStream stream (subject
+  `ai-sdlc-factory.runs.<run_id>.events`). The idempotency key of both writes is
+  `<run_id>:<transition sequence>`.
+- `stage_runs` is 1:1 with the 15 states; `(run_id, status)` is not unique
+  because the Monitoring → Research feedback loop may repeat a state.
+- `runs.specs_snapshot` pins the versions of section 9 at run start.
+
 ## Document changes
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.3 | 28.11.2026 | Added section 10: run persistence, guarded transitions, audit and event contract (ADR-027) |
 | 1.2 | 26.11.2026 | Completed section 3 with all 15 transitions and linked it to the machine-readable contract |
 | 1.1 | 16.10.2026 | Added conformance_ok, semantic_valid gates |
 | 1.0 | 16.10.2026 | Initial specification |
