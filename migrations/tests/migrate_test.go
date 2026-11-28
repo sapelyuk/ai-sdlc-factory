@@ -187,6 +187,63 @@ func TestMigrateUp(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, workspacePathExists, "task_runs.workspace_path should exist after migrations")
 
+	// ── Verify the additive 0019 columns (ADR-027) ────────────
+	// runs.outcome is NOT NULL with the documented default; specs_snapshot is
+	// nullable JSONB. The runs.status CHECK constraint must keep its 15 SDLC
+	// states: 0019 must not have touched it.
+	var outcomeDefault, outcomeNullable string
+	err = db.QueryRowContext(ctx,
+		"SELECT column_default, is_nullable FROM information_schema.columns WHERE table_name = 'runs' AND column_name = 'outcome'").
+		Scan(&outcomeDefault, &outcomeNullable)
+	require.NoError(t, err)
+	assert.Equal(t, "NO", outcomeNullable, "runs.outcome must be NOT NULL")
+	assert.Contains(t, outcomeDefault, "running", "runs.outcome must default to 'running'")
+
+	var specsType, specsNullable string
+	err = db.QueryRowContext(ctx,
+		"SELECT data_type, is_nullable FROM information_schema.columns WHERE table_name = 'runs' AND column_name = 'specs_snapshot'").
+		Scan(&specsType, &specsNullable)
+	require.NoError(t, err)
+	assert.Equal(t, "jsonb", specsType, "runs.specs_snapshot must be JSONB")
+	assert.Equal(t, "YES", specsNullable, "runs.specs_snapshot must be nullable")
+
+	var outcomeCheck string
+	err = db.QueryRowContext(ctx, `
+		SELECT pg_get_constraintdef(c.oid)
+		FROM pg_constraint c
+		JOIN pg_class t ON t.oid = c.conrelid
+		WHERE t.relname = 'runs' AND c.conname = 'runs_outcome_check'`).Scan(&outcomeCheck)
+	require.NoError(t, err, "runs_outcome_check must exist")
+	for _, value := range []string{"running", "succeeded", "failed", "cancelled"} {
+		assert.Contains(t, outcomeCheck, value, "runs_outcome_check must accept %q", value)
+	}
+
+	var statusCheck string
+	err = db.QueryRowContext(ctx, `
+		SELECT pg_get_constraintdef(c.oid)
+		FROM pg_constraint c
+		JOIN pg_class t ON t.oid = c.conrelid
+		WHERE t.relname = 'runs' AND c.conname = 'runs_status_check'`).Scan(&statusCheck)
+	require.NoError(t, err, "runs_status_check must still exist")
+	assert.Contains(t, statusCheck, "idea", "runs.status must keep the SDLC states")
+	assert.Contains(t, statusCheck, "monitoring", "runs.status must keep the SDLC states")
+	assert.NotContains(t, statusCheck, "succeeded", "0019 must not add outcome values to runs.status")
+
+	// The constraint is enforced, not only declared.
+	_, err = db.ExecContext(ctx,
+		"INSERT INTO workspaces (name, owner_id) VALUES ('migration-0019', 'human:test')")
+	require.NoError(t, err)
+	for _, outcome := range []string{"running", "succeeded", "failed", "cancelled"} {
+		_, err = db.ExecContext(ctx,
+			`INSERT INTO runs (workspace_id, name, outcome)
+			 SELECT id, 'outcome-' || $1, $1 FROM workspaces WHERE name = 'migration-0019'`, outcome)
+		require.NoError(t, err, "outcome %q must be accepted", outcome)
+	}
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO runs (workspace_id, name, outcome)
+		 SELECT id, 'outcome-invalid', 'done' FROM workspaces WHERE name = 'migration-0019'`)
+	require.Error(t, err, "an unknown outcome must be rejected")
+
 	// ── Verify HNSW index exists ──────────────────────────────
 	var idxname string
 	err = db.QueryRowContext(ctx,
@@ -311,8 +368,8 @@ func TestMigrationNumbering(t *testing.T) {
 	entries, err := os.ReadDir(migrationsDir)
 	require.NoError(t, err)
 
-	expectedUp := 18
-	expectedDown := 18
+	expectedUp := 19
+	expectedDown := 19
 
 	var upCount, downCount int
 	for _, e := range entries {
