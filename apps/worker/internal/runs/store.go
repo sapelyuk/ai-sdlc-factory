@@ -1,0 +1,120 @@
+package runs
+
+import (
+	"context"
+
+	"github.com/google/uuid"
+)
+
+// Store is the persistence surface of the run lifecycle.
+type Store interface {
+	RunStore
+	StageRunStore
+	TaskRunStore
+}
+
+// RunStore persists runs and is the only writer of runs.status.
+type RunStore interface {
+	// CreateRun inserts a run in status "idea" with outcome "running". A
+	// repeated call with the same idempotency key returns the existing row
+	// with Created == false.
+	CreateRun(ctx context.Context, params CreateRunParams) (CreateRunResult, error)
+	// GetRun returns one run of the workspace.
+	GetRun(ctx context.Context, workspaceID, runID uuid.UUID) (Run, error)
+	// UpdateRunStatus performs the guarded transition and reports a
+	// *ConflictError when the row is not in From (ADR-027 point 2).
+	UpdateRunStatus(ctx context.Context, params UpdateRunStatusParams) (UpdateRunStatusResult, error)
+}
+
+// StageRunStore persists stage runs.
+type StageRunStore interface {
+	// CreateStageRun inserts a pending stage run. A repeated call with the same
+	// idempotency key returns the existing row with Created == false.
+	CreateStageRun(ctx context.Context, params CreateStageRunParams) (CreateStageRunResult, error)
+	// UpdateStageRunStatus performs the guarded stage transition.
+	UpdateStageRunStatus(ctx context.Context, params UpdateStageRunStatusParams) (UpdateStageRunStatusResult, error)
+}
+
+// TaskRunStore persists task run statuses.
+type TaskRunStore interface {
+	// UpdateTaskRunStatus performs the guarded task transition.
+	UpdateTaskRunStatus(ctx context.Context, params UpdateTaskRunStatusParams) (UpdateTaskRunStatusResult, error)
+}
+
+// CreateRunParams is the input of CreateRun.
+type CreateRunParams struct {
+	WorkspaceID uuid.UUID
+	// IdempotencyKey is the external command identifier. It is mapped to the
+	// run UUID (see RunID), so a retry is a no-op.
+	IdempotencyKey string
+	Name           string
+}
+
+// CreateRunResult is the result of CreateRun.
+type CreateRunResult struct {
+	Run Run
+	// Created is false when the row already existed for this idempotency key.
+	Created bool
+}
+
+// UpdateRunStatusParams is the input of the guarded run transition.
+type UpdateRunStatusParams struct {
+	WorkspaceID uuid.UUID
+	RunID       uuid.UUID
+	From        RunStatus
+	To          RunStatus
+}
+
+// UpdateRunStatusResult is the result of UpdateRunStatus.
+type UpdateRunStatusResult struct {
+	Run Run
+	// Applied is false when the row was already in To: the same transition
+	// was applied by an earlier (retried) activity invocation. In that case no
+	// row changed, but the transition is not a conflict.
+	Applied bool
+}
+
+// CreateStageRunParams is the input of CreateStageRun.
+type CreateStageRunParams struct {
+	WorkspaceID uuid.UUID
+	RunID       uuid.UUID
+	// IdempotencyKey is unique per feedback cycle, for example
+	// "<run_id>:research:2". See StageRun for the cycle-identification rule.
+	IdempotencyKey string
+	Name           string
+	StageOrder     int
+}
+
+// CreateStageRunResult is the result of CreateStageRun.
+type CreateStageRunResult struct {
+	StageRun StageRun
+	Created  bool
+}
+
+// UpdateStageRunStatusParams is the input of the guarded stage transition.
+type UpdateStageRunStatusParams struct {
+	WorkspaceID uuid.UUID
+	StageRunID  uuid.UUID
+	From        StageStatus
+	To          StageStatus
+}
+
+// UpdateStageRunStatusResult is the result of UpdateStageRunStatus.
+type UpdateStageRunStatusResult struct {
+	StageRun StageRun
+	Applied  bool
+}
+
+// UpdateTaskRunStatusParams is the input of the guarded task transition.
+type UpdateTaskRunStatusParams struct {
+	WorkspaceID uuid.UUID
+	TaskRunID   uuid.UUID
+	From        TaskStatus
+	To          TaskStatus
+}
+
+// UpdateTaskRunStatusResult is the result of UpdateTaskRunStatus.
+type UpdateTaskRunStatusResult struct {
+	TaskRun TaskRun
+	Applied bool
+}
