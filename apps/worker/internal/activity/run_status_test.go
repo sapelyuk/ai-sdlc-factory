@@ -138,6 +138,8 @@ func requireRetryable(t *testing.T, err error) {
 	}
 }
 
+// validUpdateRunStatusInput models transition 3.1 of sdlc_transitions.json
+// (idea → research): the contract declares gate null, so Gate is empty.
 func validUpdateRunStatusInput() UpdateRunStatusInput {
 	return UpdateRunStatusInput{
 		WorkspaceID: uuid.New(),
@@ -145,8 +147,8 @@ func validUpdateRunStatusInput() UpdateRunStatusInput {
 		From:        string(runs.RunStatusIdea),
 		To:          string(runs.RunStatusResearch),
 		Actor:       "agent:" + uuid.New().String(),
-		Gate:        "requirements_review",
-		Reason:      "requirements approved",
+		Gate:        "",
+		Reason:      "auto-approved",
 		Sequence:    3,
 	}
 }
@@ -330,6 +332,17 @@ func TestUpdateRunStatusActivityWritesAuditAndEvent(t *testing.T) {
 	}
 	if publisher.keys[0] != input.RunID.String()+":3" {
 		t.Fatalf("publish key = %q", publisher.keys[0])
+	}
+
+	// Contract binding (sdlc_transitions.json transition 3.1 idea → research
+	// declares gate null): the audit record and the published payload must
+	// carry an empty gate. This assertion is independent of the fixture so a
+	// regression that reintroduces a gate name on a no-gate transition fails.
+	if event.Details["gate"] != "" {
+		t.Fatalf("audit gate = %v, want empty for the no-gate transition 3.1", event.Details["gate"])
+	}
+	if published.Payload.Gate != "" {
+		t.Fatalf("published gate = %q, want empty for the no-gate transition 3.1", published.Payload.Gate)
 	}
 }
 

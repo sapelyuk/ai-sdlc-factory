@@ -95,9 +95,14 @@ type UpdateRunStatusInput struct {
 	From        string     `json:"from"`
 	To          string     `json:"to"`
 	Actor       string     `json:"actor"`
-	Gate        string     `json:"gate,omitempty"`
-	Reason      string     `json:"reason,omitempty"`
-	Sequence    int64      `json:"sequence"`
+	// Gate is persisted as provided: the activity does not validate transition
+	// legality or gate identity. RunWorkflow (Stage 3) validates the transition
+	// against packages/contracts/state-machine/sdlc_transitions.json and
+	// evaluates gates before calling this activity (ADR-027 point 1). Empty
+	// string means the documented transition has no gate.
+	Gate     string `json:"gate,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	Sequence int64  `json:"sequence"`
 }
 
 // UpdateRunStatusOutput reports the persisted transition.

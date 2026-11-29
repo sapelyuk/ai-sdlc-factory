@@ -116,6 +116,8 @@ func TestRunLifecycleActivitiesIntegration(t *testing.T) {
 	runID := uuid.MustParse(created.RunID)
 	stageRunID := uuid.MustParse(stage.StageRunID)
 	update := NewUpdateRunStatusActivity(store, auditor, publisher)
+	// Transition 3.1 of sdlc_transitions.json (idea → research) declares
+	// gate null, so the fixture carries no gate name.
 	transition := UpdateRunStatusInput{
 		WorkspaceID: workspaceID,
 		RunID:       runID,
@@ -123,7 +125,7 @@ func TestRunLifecycleActivitiesIntegration(t *testing.T) {
 		From:        "idea",
 		To:          "research",
 		Actor:       "agent:" + uuid.NewString(),
-		Gate:        "requirements_review",
+		Gate:        "",
 		Reason:      "auto-approved",
 		Sequence:    0,
 	}
@@ -159,7 +161,7 @@ func TestRunLifecycleActivitiesIntegration(t *testing.T) {
 		"from":         "idea",
 		"to":           "research",
 		"actor":        transition.Actor,
-		"gate":         "requirements_review",
+		"gate":         "",
 		"reason":       "auto-approved",
 	}, details)
 
@@ -179,7 +181,7 @@ func TestRunLifecycleActivitiesIntegration(t *testing.T) {
 	assert.Equal(t, "idea", received.Payload.From)
 	assert.Equal(t, "research", received.Payload.To)
 	assert.Equal(t, transition.Actor, received.Payload.Actor)
-	assert.Equal(t, "requirements_review", received.Payload.Gate)
+	assert.Equal(t, "", received.Payload.Gate, "transition 3.1 (idea→research) has no gate in sdlc_transitions.json")
 	assert.Equal(t, "auto-approved", received.Payload.Reason)
 	assert.WithinDuration(t, time.Now(), received.Timestamp, time.Minute)
 
