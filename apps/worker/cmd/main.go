@@ -8,6 +8,7 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	temporalactivity "go.temporal.io/sdk/activity"
@@ -21,6 +22,8 @@ import (
 	agentctx "github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/context"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/gates"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/handoff"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/runevents"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/runs"
 	wf "github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/workflow"
 	sdkaudit "github.com/sapelyuk/ai-sdlc-factory/packages/sdk-go/audit"
 )
@@ -67,6 +70,21 @@ func main() {
 	// Build agent executor.
 	executor := agent.NewExecutor(llmClient, toolClient, ctxBuilder, hb, hv)
 
+	// Connect to NATS JetStream for run lifecycle events (issue #169). A broker
+	// that cannot be reached must not stop the worker: publishing degrades to a
+	// no-op and the log says so, exactly like the audit log degrades when no
+	// database is configured.
+	var publisher runevents.Publisher = runevents.NopPublisher{}
+	if strings.TrimSpace(cfg.NATSURL) != "" {
+		jsPublisher, err := runevents.Connect(cfg.NATSURL)
+		if err != nil {
+			log.Printf("run events: %v (continuing without event publishing)", err)
+		} else {
+			defer jsPublisher.Close()
+			publisher = jsPublisher
+		}
+	}
+
 	// Create Temporal worker.
 	w := worker.New(tClient, cfg.TaskQueue, worker.Options{})
 
@@ -111,6 +129,33 @@ func main() {
 		temporalactivity.RegisterOptions{
 			Name: wf.BudgetDailyCheckActivityName,
 		})
+
+	// Register run lifecycle activities (issue #169, Stage 2). UpdateRunStatus
+	// is the only writer of runs.status (ADR-027): it applies the guarded
+	// transition, appends the run_status_changed audit record and publishes the
+	// RUN_EVENT_TYPE_STAGE_TRANSITION event.
+	runStore := runs.NewPostgresStore(pool)
+	runAuditor := sdkaudit.NewLogger(pool)
+	w.RegisterActivityWithOptions(activity.NewCreateRunActivity(runStore).Execute, temporalactivity.RegisterOptions{
+		Name: wf.CreateRunActivityName,
+	})
+	w.RegisterActivityWithOptions(
+		activity.NewUpdateRunStatusActivity(runStore, runAuditor, publisher).Execute,
+		temporalactivity.RegisterOptions{
+			Name: wf.UpdateRunStatusActivityName,
+		})
+	w.RegisterActivityWithOptions(activity.NewCreateStageRunActivity(runStore).Execute, temporalactivity.RegisterOptions{
+		Name: wf.CreateStageRunActivityName,
+	})
+	w.RegisterActivityWithOptions(activity.NewUpdateStageRunStatusActivity(runStore).Execute, temporalactivity.RegisterOptions{
+		Name: wf.UpdateStageRunStatusActivityName,
+	})
+	w.RegisterActivityWithOptions(activity.NewUpdateTaskRunStatusActivity(runStore).Execute, temporalactivity.RegisterOptions{
+		Name: wf.UpdateTaskRunStatusActivityName,
+	})
+	w.RegisterActivityWithOptions(activity.NewPublishRunEventActivity(publisher).Execute, temporalactivity.RegisterOptions{
+		Name: wf.PublishRunEventActivityName,
+	})
 
 	// Start health-check server in background.
 	go startHealthz()

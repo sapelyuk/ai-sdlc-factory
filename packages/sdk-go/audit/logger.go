@@ -25,6 +25,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -54,6 +56,10 @@ const (
 	ActionBudgetWarning    = "budget_warning"
 	ActionBudgetExceeded   = "budget_exceeded"
 	ActionRunKilled        = "run_killed"
+	// ActionRunStatusChanged records an accepted SDLC transition (ADR-027
+	// point 4). Details carry the StageTransitionPayload fields:
+	// {run_id, stage_run_id, from, to, actor, gate, reason}.
+	ActionRunStatusChanged = "run_status_changed"
 )
 
 // Actor ID prefixes. An actor is "agent:<uuid>", "human:<uuid>",
@@ -70,6 +76,7 @@ var (
 	ErrMissingWorkspace = errors.New("audit: workspace ID is required")
 	ErrMissingActor     = errors.New("audit: actor ID is required")
 	ErrMissingAction    = errors.New("audit: action is required")
+	ErrInvalidActor     = errors.New("audit: invalid actor ID")
 )
 
 // Event is one audit-worthy action performed by an actor.
@@ -326,3 +333,40 @@ func AgentActor(agentID uuid.UUID) string { return ActorPrefixAgent + agentID.St
 
 // SystemActor formats a system actor ID for a platform service.
 func SystemActor(service string) string { return ActorPrefixSystem + service }
+
+// actorNamePattern bounds a system/service suffix. The first character is
+// alphanumeric so an actor name is never empty or a bare separator.
+var actorNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// ValidateActor reports whether id follows the actor contract:
+//
+//	"agent:<uuid>"     an AI agent from the registry;
+//	"human:<uuid>"     a human user;
+//	"system:<service>" a platform service acting on its own behalf;
+//	"service:<name>"   another service calling with a delegated identity.
+//
+// The prefix is mandatory. Agent and human IDs must carry a UUID suffix so an
+// audit row can be joined back to the registry; system and service names must
+// be non-empty and contain only letters, digits, '.', '_' or '-'. Validate
+// (the generic event check) intentionally stays permissive: legacy events and
+// tests carry symbolic actors, so the strict format is enforced by the code
+// paths that write new transitions.
+func ValidateActor(id string) error {
+	prefix, suffix, ok := strings.Cut(id, ":")
+	if !ok || suffix == "" {
+		return fmt.Errorf("%w: %q", ErrInvalidActor, id)
+	}
+	switch prefix + ":" {
+	case ActorPrefixAgent, ActorPrefixHuman:
+		if _, err := uuid.Parse(suffix); err != nil {
+			return fmt.Errorf("%w: %q must carry a UUID suffix", ErrInvalidActor, id)
+		}
+	case ActorPrefixSystem, ActorPrefixService:
+		if !actorNamePattern.MatchString(suffix) {
+			return fmt.Errorf("%w: %q has an invalid service name", ErrInvalidActor, id)
+		}
+	default:
+		return fmt.Errorf("%w: %q has an unknown prefix", ErrInvalidActor, id)
+	}
+	return nil
+}

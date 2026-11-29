@@ -1,0 +1,292 @@
+package runs
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	postgrescontainer "github.com/testcontainers/testcontainers-go/modules/postgres"
+)
+
+// TestPostgresStoreRunLifecycle exercises the store against a real PostgreSQL
+// container (migration 0002 + 0019). It pins the guarded-update contract:
+// a foreign from-status is a conflict and changes nothing, while a replay of
+// the same transition is idempotent. Skipped when Docker is unavailable.
+func TestPostgresStoreRunLifecycle(t *testing.T) {
+	pool := startRunsPostgres(t, "runs_test")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	t.Cleanup(cancel)
+
+	store := NewPostgresStore(pool)
+	ws := uuid.New()
+	seedWorkspace(t, ctx, pool, ws, "runs")
+
+	// ── CreateRun is idempotent on the external command key ──
+	first, err := store.CreateRun(ctx, CreateRunParams{
+		WorkspaceID: ws, IdempotencyKey: "command-1", Name: "Run one",
+	})
+	require.NoError(t, err)
+	require.True(t, first.Created)
+	require.Equal(t, RunID(ws, "command-1"), first.Run.ID)
+	require.Equal(t, RunStatusIdea, first.Run.Status)
+	require.Equal(t, OutcomeRunning, first.Run.Outcome)
+	require.Nil(t, first.Run.SpecsSnapshot)
+
+	second, err := store.CreateRun(ctx, CreateRunParams{
+		WorkspaceID: ws, IdempotencyKey: "command-1", Name: "Run one (retry)",
+	})
+	require.NoError(t, err)
+	assert.False(t, second.Created, "a repeated key must not insert a duplicate")
+	assert.Equal(t, first.Run.ID, second.Run.ID)
+	assert.Equal(t, "Run one", second.Run.Name, "the existing row wins over the retry payload")
+
+	var runCount int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM runs WHERE workspace_id = $1`, ws).Scan(&runCount))
+	assert.Equal(t, 1, runCount)
+
+	// ── Guarded update: accepted ──────────────────────────────
+	accepted, err := store.UpdateRunStatus(ctx, UpdateRunStatusParams{
+		WorkspaceID: ws, RunID: first.Run.ID,
+		From: RunStatusIdea, To: RunStatusResearch,
+	})
+	require.NoError(t, err)
+	require.True(t, accepted.Applied)
+	assert.Equal(t, RunStatusResearch, accepted.Run.Status)
+
+	// ── Guarded update: foreign from-status is a conflict ─────
+	_, err = store.UpdateRunStatus(ctx, UpdateRunStatusParams{
+		WorkspaceID: ws, RunID: first.Run.ID,
+		From: RunStatusIdea, To: RunStatusRequirements,
+	})
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrConflict)
+
+	var conflict *ConflictError
+	require.ErrorAs(t, err, &conflict)
+	assert.Equal(t, string(RunStatusResearch), conflict.Current,
+		"the conflict must report the observed status")
+	assert.Equal(t, string(RunStatusIdea), conflict.From)
+
+	current, err := store.GetRun(ctx, ws, first.Run.ID)
+	require.NoError(t, err)
+	assert.Equal(t, RunStatusResearch, current.Status, "a rejected transition must not move the run")
+
+	// ── Guarded update: replay of the same transition ────────
+	replay, err := store.UpdateRunStatus(ctx, UpdateRunStatusParams{
+		WorkspaceID: ws, RunID: first.Run.ID,
+		From: RunStatusIdea, To: RunStatusResearch,
+	})
+	require.NoError(t, err, "a retried activity must not fail after a lost ack")
+	assert.False(t, replay.Applied)
+	assert.Equal(t, RunStatusResearch, replay.Run.Status)
+
+	// ── Stage runs: feedback cycles may repeat a status ──────
+	stage1, err := store.CreateStageRun(ctx, CreateStageRunParams{
+		WorkspaceID: ws, RunID: first.Run.ID, IdempotencyKey: "research:1",
+		Name: "Research", StageOrder: 1,
+	})
+	require.NoError(t, err)
+	require.True(t, stage1.Created)
+	assert.Equal(t, StageStatusPending, stage1.StageRun.Status)
+
+	stageRetry, err := store.CreateStageRun(ctx, CreateStageRunParams{
+		WorkspaceID: ws, RunID: first.Run.ID, IdempotencyKey: "research:1",
+		Name: "Research", StageOrder: 1,
+	})
+	require.NoError(t, err)
+	assert.False(t, stageRetry.Created)
+	assert.Equal(t, stage1.StageRun.ID, stageRetry.StageRun.ID)
+
+	// A second Research cycle is a new row with the same (run_id, status).
+	stage2, err := store.CreateStageRun(ctx, CreateStageRunParams{
+		WorkspaceID: ws, RunID: first.Run.ID, IdempotencyKey: "research:2",
+		Name: "Research", StageOrder: 1,
+	})
+	require.NoError(t, err)
+	require.True(t, stage2.Created)
+	assert.NotEqual(t, stage1.StageRun.ID, stage2.StageRun.ID)
+
+	var stageCount int
+	require.NoError(t, pool.QueryRow(ctx,
+		`SELECT count(*) FROM stage_runs WHERE run_id = $1 AND status = 'pending'`, first.Run.ID).Scan(&stageCount))
+	assert.Equal(t, 2, stageCount, "(run_id, status) must not be unique")
+
+	// ── Stage transition stamps started_at/completed_at ──────
+	stageRunning, err := store.UpdateStageRunStatus(ctx, UpdateStageRunStatusParams{
+		WorkspaceID: ws, StageRunID: stage1.StageRun.ID,
+		From: StageStatusPending, To: StageStatusRunning,
+	})
+	require.NoError(t, err)
+	assert.True(t, stageRunning.Applied)
+	require.NotNil(t, stageRunning.StageRun.StartedAt)
+	assert.Nil(t, stageRunning.StageRun.CompletedAt)
+
+	stageApproved, err := store.UpdateStageRunStatus(ctx, UpdateStageRunStatusParams{
+		WorkspaceID: ws, StageRunID: stage1.StageRun.ID,
+		From: StageStatusRunning, To: StageStatusApproved,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, stageApproved.StageRun.CompletedAt)
+
+	_, err = store.UpdateStageRunStatus(ctx, UpdateStageRunStatusParams{
+		WorkspaceID: ws, StageRunID: stage1.StageRun.ID,
+		From: StageStatusPending, To: StageStatusRunning,
+	})
+	assert.ErrorIs(t, err, ErrConflict)
+
+	// ── Task runs ─────────────────────────────────────────────
+	agentID := seedAgent(t, ctx, pool, ws)
+	taskID := seedTaskRun(t, ctx, pool, ws, stage1.StageRun.ID, agentID)
+
+	taskRunning, err := store.UpdateTaskRunStatus(ctx, UpdateTaskRunStatusParams{
+		WorkspaceID: ws, TaskRunID: taskID,
+		From: TaskStatusPending, To: TaskStatusRunning,
+	})
+	require.NoError(t, err)
+	assert.True(t, taskRunning.Applied)
+	require.NotNil(t, taskRunning.TaskRun.StartedAt)
+
+	taskDone, err := store.UpdateTaskRunStatus(ctx, UpdateTaskRunStatusParams{
+		WorkspaceID: ws, TaskRunID: taskID,
+		From: TaskStatusRunning, To: TaskStatusCompleted,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, taskDone.TaskRun.CompletedAt)
+
+	_, err = store.UpdateTaskRunStatus(ctx, UpdateTaskRunStatusParams{
+		WorkspaceID: ws, TaskRunID: taskID,
+		From: TaskStatusPending, To: TaskStatusRunning,
+	})
+	assert.ErrorIs(t, err, ErrConflict)
+
+	// A missing row is reported as not found, not as a conflict.
+	_, err = store.UpdateTaskRunStatus(ctx, UpdateTaskRunStatusParams{
+		WorkspaceID: ws, TaskRunID: uuid.New(),
+		From: TaskStatusPending, To: TaskStatusRunning,
+	})
+	assert.True(t, errors.Is(err, ErrNotFound), "error = %v", err)
+}
+
+func seedWorkspace(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ws uuid.UUID, name string) {
+	t.Helper()
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `SELECT set_config('app.current_workspace_id', $1, true)`, ws.String())
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `INSERT INTO workspaces (id, name, owner_id) VALUES ($1, $2, 'human:test')`, ws, name)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit(ctx))
+}
+
+func seedAgent(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ws uuid.UUID) uuid.UUID {
+	t.Helper()
+	squadID, profileID, agentID := uuid.New(), uuid.New(), uuid.New()
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `SELECT set_config('app.current_workspace_id', $1, true)`, ws.String())
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `INSERT INTO squads (id, workspace_id, name) VALUES ($1, $2, 'squad')`, squadID, ws)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO model_profiles (id, workspace_id, name, provider, model_name, capability)
+		VALUES ($1, $2, 'profile', 'test', 'test-model', 'code-fast')`, profileID, ws)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO agents (id, squad_id, workspace_id, name, role_version, model_profile_id)
+		VALUES ($1, $2, $3, 'agent', 'v1', $4)`, agentID, squadID, ws, profileID)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit(ctx))
+	return agentID
+}
+
+func seedTaskRun(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ws, stageRunID, agentID uuid.UUID) uuid.UUID {
+	t.Helper()
+	taskID := uuid.New()
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `SELECT set_config('app.current_workspace_id', $1, true)`, ws.String())
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO task_runs (id, stage_run_id, workspace_id, name, agent_id)
+		VALUES ($1, $2, $3, 'task', $4)`, taskID, stageRunID, ws, agentID)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit(ctx))
+	return taskID
+}
+
+// startRunsPostgres starts a PostgreSQL container, applies migrations 0001,
+// 0002 and 0019, and returns the connection pool.
+//
+// Docker availability is the only permitted skip reason, and never on CI: a
+// container that cannot start in CI fails the build instead of silently
+// dropping integration coverage to zero.
+func startRunsPostgres(t *testing.T, dbName string) *pgxpool.Pool {
+	t.Helper()
+
+	if output, err := exec.CommandContext(t.Context(), "docker", "info").CombinedOutput(); err != nil {
+		if ci := os.Getenv("CI"); ci != "" && ci != "false" {
+			t.Fatalf("Docker required for integration test: %s", strings.TrimSpace(string(output)))
+		}
+		t.Skipf("Docker unavailable; skipping: %s", strings.TrimSpace(string(output)))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	t.Cleanup(cancel)
+
+	container, err := postgrescontainer.Run(ctx, "pgvector/pgvector:pg18",
+		postgrescontainer.WithDatabase(dbName),
+		postgrescontainer.WithUsername(dbName),
+		postgrescontainer.WithPassword(dbName),
+		postgrescontainer.BasicWaitStrategies(),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = container.Terminate(ctx) })
+
+	dsn, err := container.ConnectionString(ctx, "sslmode=disable")
+	require.NoError(t, err)
+	pool, err := pgxpool.New(ctx, dsn)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	for _, name := range []string{
+		"0001_init_squads_and_agents.up.sql",
+		"0002_init_tasks_and_sdlc.up.sql",
+		"0019_runs_outcome_and_specs_snapshot.up.sql",
+	} {
+		contents, err := os.ReadFile(filepath.Join(repoRoot(t), "migrations", "postgres", name))
+		require.NoError(t, err, "read migration %s", name)
+		if _, err := pool.Exec(ctx, string(contents)); err != nil {
+			t.Fatalf("apply migration %s: %v", name, err)
+		}
+	}
+	return pool
+}
+
+// repoRoot walks up the directory tree to find the repository root.
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "migrations", "postgres", "0001_init_squads_and_agents.up.sql")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatal("could not locate repository root")
+		}
+		dir = parent
+	}
+}
