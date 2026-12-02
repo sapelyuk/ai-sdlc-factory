@@ -24,4 +24,12 @@ const (
 
 	// PublishRunEventActivityName publishes a transition event to JetStream.
 	PublishRunEventActivityName = "PublishRunEvent"
+
+	// GetRunActivityName reads the current persisted state of a run.
+	// Added in Stage 3 for the conflict re-read path (ADR-027 point 2).
+	GetRunActivityName = "GetRun"
+
+	// LoadSDLCContractActivityName loads the authoritative SDLC transition
+	// table from the contract JSON file (issue #169, Stage 3).
+	LoadSDLCContractActivityName = "LoadSDLCContract"
 )

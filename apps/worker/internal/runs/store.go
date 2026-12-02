@@ -48,6 +48,12 @@ type CreateRunParams struct {
 	// run UUID (see RunID), so a retry is a no-op.
 	IdempotencyKey string
 	Name           string
+	// SpecsSnapshot is the raw JSONB pinned at run start (ADR-027 point 6).
+	// It is written by the first create only: a retried create hits
+	// ON CONFLICT (id) DO NOTHING, so the original snapshot survives and the
+	// column stays immutable for the life of the run. An empty value stores
+	// NULL, which is what a run created before Stage 3 carries.
+	SpecsSnapshot []byte
 }
 
 // CreateRunResult is the result of CreateRun.

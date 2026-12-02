@@ -2,6 +2,7 @@ package activity
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -29,10 +30,13 @@ import (
 
 // CreateRunInput starts a run. IdempotencyKey is the external command
 // identifier: a retried activity maps to the same run row.
+// SpecsSnapshot pins the resolved contract/spec versions for the whole run
+// lifetime (ADR-027 point 6, issue #169 Stage 3). When nil, the column stays NULL.
 type CreateRunInput struct {
-	WorkspaceID    uuid.UUID `json:"workspace_id"`
-	IdempotencyKey string    `json:"idempotency_key"`
-	Name           string    `json:"name"`
+	WorkspaceID    uuid.UUID       `json:"workspace_id"`
+	IdempotencyKey string          `json:"idempotency_key"`
+	Name           string          `json:"name"`
+	SpecsSnapshot  json.RawMessage `json:"specs_snapshot,omitempty"`
 }
 
 // CreateRunOutput reports the persisted run.
@@ -42,6 +46,9 @@ type CreateRunOutput struct {
 	Outcome string `json:"outcome"`
 	// Created is false when the idempotency key already had a run.
 	Created bool `json:"created"`
+	// SpecsPinned is true when a specs_snapshot was stored with the run
+	// (issue #169, Stage 3).
+	SpecsPinned bool `json:"specs_pinned,omitempty"`
 }
 
 // CreateRunActivity inserts a run in status "idea" with outcome "running".
@@ -70,15 +77,60 @@ func (a *CreateRunActivity) Execute(ctx context.Context, input CreateRunInput) (
 		WorkspaceID:    input.WorkspaceID,
 		IdempotencyKey: input.IdempotencyKey,
 		Name:           input.Name,
+		SpecsSnapshot:  input.SpecsSnapshot,
 	})
 	if err != nil {
 		return CreateRunOutput{}, mapRunStoreError(err)
 	}
 	return CreateRunOutput{
-		RunID:   result.Run.ID.String(),
-		Status:  string(result.Run.Status),
-		Outcome: string(result.Run.Outcome),
-		Created: result.Created,
+		RunID:       result.Run.ID.String(),
+		Status:      string(result.Run.Status),
+		Outcome:     string(result.Run.Outcome),
+		Created:     result.Created,
+		SpecsPinned: len(input.SpecsSnapshot) > 0,
+	}, nil
+}
+
+// ── GetRun ────────────────────────────────────────────────────────
+
+// GetRunInput reads one run by ID.
+type GetRunInput struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	RunID       uuid.UUID `json:"run_id"`
+}
+
+// GetRunOutput returns the persisted run state (issue #169, Stage 3).
+type GetRunOutput struct {
+	RunID         string          `json:"run_id"`
+	Status        string          `json:"status"`
+	Outcome       string          `json:"outcome"`
+	SpecsSnapshot json.RawMessage `json:"specs_snapshot,omitempty"`
+}
+
+// GetRunActivity reads the current state of a run.
+type GetRunActivity struct {
+	store runs.RunStore
+}
+
+// NewGetRunActivity creates the activity.
+func NewGetRunActivity(store runs.RunStore) *GetRunActivity {
+	return &GetRunActivity{store: store}
+}
+
+// Execute returns the current persisted state of the run.
+func (a *GetRunActivity) Execute(ctx context.Context, input GetRunInput) (GetRunOutput, error) {
+	if input.WorkspaceID == uuid.Nil || input.RunID == uuid.Nil {
+		return GetRunOutput{}, invalidInput("workspace_id and run_id are required", nil)
+	}
+	run, err := a.store.GetRun(ctx, input.WorkspaceID, input.RunID)
+	if err != nil {
+		return GetRunOutput{}, mapRunStoreError(err)
+	}
+	return GetRunOutput{
+		RunID:         run.ID.String(),
+		Status:        string(run.Status),
+		Outcome:       string(run.Outcome),
+		SpecsSnapshot: run.SpecsSnapshot,
 	}, nil
 }
 

@@ -49,3 +49,20 @@ func TestLoad_NATSURL(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "nats://nats:4222", cfg.NATSURL)
 }
+
+// TestContractPath guards the SDLC transition table path (issue #169, Stage 3):
+// the override wins, and an empty value falls back to the conventional
+// location that the worker image ships.
+func TestContractPath(t *testing.T) {
+	require.Equal(t, defaultContractPath, (&Config{}).ContractPath())
+	require.Equal(t, defaultContractPath, (&Config{SDLCContractPath: "   "}).ContractPath())
+	require.Equal(t, "/custom/contract.json", (&Config{SDLCContractPath: "/custom/contract.json"}).ContractPath())
+}
+
+// TestLoad_SDLCContractPathEnv verifies the environment override is read.
+func TestLoad_SDLCContractPathEnv(t *testing.T) {
+	t.Setenv("SDLC_CONTRACT_PATH", "/etc/sdlc/transitions.json")
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, "/etc/sdlc/transitions.json", cfg.ContractPath())
+}

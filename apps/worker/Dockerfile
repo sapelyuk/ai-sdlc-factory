@@ -26,6 +26,11 @@ WORKDIR /app
 
 COPY --from=builder /worker /app/worker
 
+# The RunWorkflow loads the authoritative SDLC transition table at startup of a
+# run (issue #169, Stage 3). Its default path is relative to the working
+# directory, so the contract has to ship in the runtime image.
+COPY packages/contracts/state-machine/sdlc_transitions.json /app/packages/contracts/state-machine/sdlc_transitions.json
+
 RUN chown -R appuser:appgroup /app
 
 USER appuser
