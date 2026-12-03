@@ -137,9 +137,10 @@ func (a *GetRunActivity) Execute(ctx context.Context, input GetRunInput) (GetRun
 // ── UpdateRunStatus ───────────────────────────────────────────────
 
 // UpdateRunStatusInput performs one accepted SDLC transition. Sequence is the
-// zero-based ordinal of the transition in the run lifecycle and is owned by
-// the workflow (Stage 3): it is the idempotency key of the audit record and of
-// the published event.
+// one-based ordinal of the transition in the run lifecycle and is owned by
+// the workflow (Stage 3): the workflow seeds it at 0 and increments before
+// each record, so the first transition carries 1. It is the idempotency key
+// of the audit record and of the published event.
 type UpdateRunStatusInput struct {
 	WorkspaceID uuid.UUID  `json:"workspace_id"`
 	RunID       uuid.UUID  `json:"run_id"`

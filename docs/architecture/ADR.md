@@ -499,7 +499,10 @@ that does not match the executed transition.
 2. **Optimistic locking.** The status update is guarded:
    `UPDATE runs SET status = $to, updated_at = now() WHERE id = $1 AND status = $from`.
    A zero-row result is a conflict: the workflow re-reads the row, re-evaluates
-   the transition and does not retry the same write blindly.
+   the transition and does not retry the same write blindly. Re-reads are
+   bounded: after 3 unresolved conflicts `RunWorkflow` fails with an error that
+   routes to human escalation (issue #40). The escalation path itself is out of
+   scope for Stage 3 of #169.
 3. **Outcome is separate from status.** `runs.outcome` records how the run
    ended: `running`, `succeeded`, `failed` or `cancelled` (`TEXT` with a CHECK
    constraint, default `running`). The `runs.status` CHECK constraint is not
@@ -511,6 +514,14 @@ that does not match the executed transition.
    `StageTransitionPayload` of `run_events.proto`. There is no separate
    `run_transitions` table. The audit log is append-only, hash-chained and
    workspace-scoped, so it already provides tamper-evident history.
+   A gate rejection or a stage-deadline expiry does not change `runs.status`;
+   it is recorded as a `stay_in_state` record (`from == to`) carrying the same
+   field set with the rejection or deadline `reason`. The idempotency key of
+   every record is `<run_id>:<transition sequence>` (with a `:rejected` or
+   `:deadline` suffix for the non-transition records). The sequence is a
+   one-based ordinal incremented before each record — accepted transitions and
+   `stay_in_state` records alike — so two rejections of the same state never
+   collide on the key.
 5. **Who starts a run.** The run-start endpoint lands in #163. `apps/api`
    obtains a Temporal client and starts `RunWorkflow`; it does not create the
    run row itself. The workflow owns the run lifecycle from the first status
@@ -520,7 +531,10 @@ that does not match the executed transition.
    `process_version`, `model_profiles[]`, `knowledge_snapshot_id`,
    `slp_version`, `slpr_version`, `am_version`, per `SDLC_STATE_MACHINE.md`
    §9). The snapshot is written once at run start and is immutable for the
-   life of the run.
+   life of the run: the idempotent `CreateRun` insert uses
+   `ON CONFLICT (idempotency_key) DO NOTHING`, so a replayed command that
+   carries a different snapshot returns the existing run without overwriting
+   the pinned value.
 7. **StageRun granularity.** `stage_runs` is 1:1 with the 15 SDLC statuses:
    one StageRun per state, not one per `Process.stages[]` entry. A
    `Process.stages` entry may map to one or several SDLC statuses; the mapping
@@ -535,7 +549,9 @@ that does not match the executed transition.
   workflow. A failed API call does not leave a half-written run.
 - A concurrent status change is detected by the guarded `UPDATE` and resolved
   by re-reading the row. The workflow never overwrites a status it did not
-  observe.
+  observe. Re-reads are bounded to keep a persistently conflicting run from
+  spinning: an unresolved conflict fails the workflow and is escalated to a
+  human (issue #40).
 - `runs.outcome` can be set without touching the status CHECK, so the 15-state
   contract stays stable while terminal outcomes become queryable.
 - Transition history has the same retention and tamper-evidence as the rest of
@@ -556,6 +572,7 @@ issues #169, #163, #164, #40.
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.11 | 03.12.2026 | Bounded conflict retries (§2), stay_in_state semantics for rejection/deadline (§4), replay immutability for specs_snapshot (§6). |
 | 1.10 | 26.11.2026 | Added ADR-027 (run state authority and persistence). |
 | 1.9 | 16.11.2026 | Added ADR-026 (Redis for idempotency caches). |
 | 1.8 | 30.10.2026 | Added ADR-024 (data-only migrations) and ADR-025 (pinning exceptions). |

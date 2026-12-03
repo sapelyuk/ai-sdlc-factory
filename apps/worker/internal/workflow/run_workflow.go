@@ -102,6 +102,7 @@ var agentStates = map[string]bool{
 const (
 	defaultFeedbackTimeout = 24 * time.Hour
 	defaultMaxFeedback     = 1
+	maxConflictRetries     = 3 // bounded re-read/reeval on StatusConflict (ADR-027 point 2)
 )
 
 // RunWorkflow is the single writer of runs.status (ADR-027 point 1). It loads
@@ -147,6 +148,7 @@ func RunWorkflow(ctx workflow.Context, input RunInput) (*RunResult, error) {
 	// ── 4. Loop state ──────────────────────────────────────────────
 	current := createOut.Status
 	var sequence int64
+	var retries int
 	cycle := 1
 	feedbackCycles := 0
 	maxFeedback := input.MaxFeedbackCycles
@@ -195,18 +197,26 @@ stateLoop:
 		var facts gates.Facts
 		switch t.Initiator {
 		case statemachine.InitiatorExternalEvidence:
-			facts = waitForEvidence(ctx, sigCh, contract, current, t, input, runID, sequence)
+			facts = waitForEvidence(ctx, sigCh, contract, current, t,
+				input, runID, stageRunID, sequence)
 		case statemachine.InitiatorScheduled:
 			ev, got := waitForEvidenceWithTimeout(ctx, sigCh, contract, current, t,
-				input, runID, sequence, feedbackTimeout)
+				input, runID, stageRunID, sequence, feedbackTimeout)
 			if !got {
 				// No feedback trigger before the deadline: the run stays in
 				// the scheduled state and the loop ends (SDLC_STATE_MACHINE.md
-				// §7: no feedback task, no new cycle).
+				// §7: no feedback task, no new cycle). The deadline audit is
+				// written inside waitForEvidenceWithTimeout.
 				break stateLoop
 			}
 			facts = ev
 		}
+
+		// Every attempt — accepted or rejected — consumes a sequence number,
+		// so the monotonic counter stays honest and each rejection gets its
+		// own child workflow ID and audit idempotency key (reviewer finding
+		// M1 on PR #176).
+		sequence++
 
 		// Evaluate gate (all types: auto, agent_review, human_approval).
 		if t.Gate != "" {
@@ -224,16 +234,19 @@ stateLoop:
 				return nil, fmt.Errorf("run: gate %s: %w", t.Gate, gateErr)
 			}
 			if !outcome.IsPassed() {
-				auditRejected(ctx, input, runID, current, t, outcome.Reason, sequence)
+				auditRejected(ctx, input, runID, stageRunID, current, t,
+					resolveActor(t, input), outcome.Reason, sequence)
 				if outcome.Rejected && t.Error.Escalation == statemachine.EscalationNone {
-					returnToSender(ctx, input, runID, current, contract, outcome.Reason, sequence)
+					if err := returnToSender(ctx, input, runID, current, contract,
+						outcome.Reason, sequence); err != nil {
+						return nil, fmt.Errorf("run: return to sender %s: %w", current, err)
+					}
 				}
 				continue
 			}
 		}
 
 		// Apply the transition.
-		sequence++
 		actor := resolveActor(t, input)
 		applied, applyErr := applyTransition(ctx, input, runID, stageRunID,
 			current, t.To, t.Gate, actor, t.Condition, sequence)
@@ -241,7 +254,17 @@ stateLoop:
 			return nil, fmt.Errorf("run: apply %s->%s: %w", current, t.To, applyErr)
 		}
 		if !applied {
-			// Conflict: re-read current status (ADR-027 point 2).
+			// Conflict: re-read current status and re-evaluate (ADR-027
+			// point 2). The re-read loop is bounded: after maxConflictRetries
+			// unresolved conflicts the workflow fails visibly rather than
+			// degrading silently. A human escalation for this case belongs to
+			// the escalation infrastructure (#40), not to Stage 3.
+			retries++
+			if retries > maxConflictRetries {
+				return nil, fmt.Errorf(
+					"run: conflict on %s->%s unresolved after %d re-reads (escalation pending #40)",
+					current, t.To, maxConflictRetries)
+			}
 			actual, readErr := readRunStatus(ctx, input, runID)
 			if readErr != nil {
 				return nil, fmt.Errorf("run: conflict re-read: %w", readErr)
@@ -249,6 +272,7 @@ stateLoop:
 			current = actual
 			continue
 		}
+		retries = 0
 		current = t.To
 	}
 
@@ -342,13 +366,14 @@ func waitForEvidence(
 	t statemachine.Transition,
 	input RunInput,
 	runID uuid.UUID,
+	stageRunID uuid.UUID,
 	sequence int64,
 ) gates.Facts {
 	for {
 		var cmd TransitionCommand
 		sigCh.Receive(ctx, &cmd)
 		if !validateCommand(contract, current, cmd.To) {
-			auditRejectedCommand(ctx, input, runID, current, cmd, sequence)
+			auditRejectedCommand(ctx, input, runID, stageRunID, current, cmd, t.Gate, sequence)
 			continue
 		}
 		return cmd.Facts
@@ -365,6 +390,7 @@ func waitForEvidenceWithTimeout(
 	t statemachine.Transition,
 	input RunInput,
 	runID uuid.UUID,
+	stageRunID uuid.UUID,
 	sequence int64,
 	timeout time.Duration,
 ) (gates.Facts, bool) {
@@ -382,10 +408,13 @@ func waitForEvidenceWithTimeout(
 		sel.Select(ctx)
 
 		if !received {
+			// Deadline exceeded: stay in the current state and audit the
+			// reason (stay_in_state semantics of the contract).
+			auditDeadlineExceeded(ctx, input, runID, stageRunID, current, t, sequence)
 			return nil, false // timeout
 		}
 		if !validateCommand(contract, current, cmd.To) {
-			auditRejectedCommand(ctx, input, runID, current, cmd, sequence)
+			auditRejectedCommand(ctx, input, runID, stageRunID, current, cmd, t.Gate, sequence)
 			continue
 		}
 		return cmd.Facts, true
@@ -411,21 +440,23 @@ func returnToSender(
 	contract *statemachine.Contract,
 	reason string,
 	sequence int64,
-) {
+) error {
 	producer, ok := producerState(contract, reviewState)
 	if !ok || !agentStates[producer] {
-		return
+		return nil
 	}
 	// The sequence makes the rework child unique per rejection, so a second
 	// rejection of the same review does not collide with the first child's
-	// workflow ID (Temporal rejects a duplicate child workflow ID).
+	// workflow ID (Temporal rejects a duplicate child workflow ID). Because
+	// the workflow increments the sequence before every attempt — including
+	// a rejected one — each rejection produces a distinct child ID.
 	taskRunID := uuid.NewSHA1(uuid.NameSpaceURL,
 		[]byte(fmt.Sprintf("ai-sdlc-factory:rework:%s:%s:%d", runID, producer, sequence)))
 
 	childCtx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
 		WorkflowID: fmt.Sprintf("task-run-%s", taskRunID),
 	})
-	_ = workflow.ExecuteChildWorkflow(childCtx, TaskRunWorkflow, TaskRunInput{
+	if err := workflow.ExecuteChildWorkflow(childCtx, TaskRunWorkflow, TaskRunInput{
 		TaskRunID:        taskRunID.String(),
 		WorkspaceID:      input.WorkspaceID,
 		RunID:            runID.String(),
@@ -434,7 +465,10 @@ func returnToSender(
 		ProjectID:        input.ProjectID,
 		TaskDescription:  input.Goal,
 		IncomingFeedback: []string{reason},
-	}).Get(ctx, nil)
+	}).Get(ctx, nil); err != nil {
+		return fmt.Errorf("rework child %s seq %d: %w", producer, sequence, err)
+	}
+	return nil
 }
 
 // ── Transition application ───────────────────────────────────────
@@ -489,13 +523,17 @@ func readRunStatus(ctx workflow.Context, input RunInput, runID uuid.UUID) (strin
 // ── Audit helpers ────────────────────────────────────────────────
 
 // auditRejected writes the audit record for a gate rejection (the run stays in
-// its current state; contract error.status = stay_in_state).
+// its current state; contract error.status = stay_in_state). Details carry the
+// full ADR-027 point 4 field set: run_id, stage_run_id, from, to, actor, gate,
+// reason.
 func auditRejected(
 	ctx workflow.Context,
 	input RunInput,
 	runID uuid.UUID,
+	stageRunID uuid.UUID,
 	current string,
 	t statemachine.Transition,
+	actor string,
 	reason string,
 	sequence int64,
 ) {
@@ -507,24 +545,29 @@ func auditRejected(
 		IdempotencyKey: key,
 		ResourceID:     runID.String(),
 		Details: map[string]any{
-			"run_id": runID.String(),
-			"from":   current,
-			"to":     t.To,
-			"status": "stay_in_state",
-			"gate":   t.Gate,
-			"reason": reason,
+			"run_id":       runID.String(),
+			"stage_run_id": stageRunID.String(),
+			"from":         current,
+			"to":           t.To,
+			"status":       "stay_in_state",
+			"actor":        actor,
+			"gate":         t.Gate,
+			"reason":       reason,
 		},
 	})
 }
 
 // auditRejectedCommand writes the audit record for an illegal transition
-// command (undocumented pair rejected by the contract guard).
+// command (undocumented pair rejected by the contract guard). Details carry
+// the full ADR-027 point 4 field set, with the actor taken from the command.
 func auditRejectedCommand(
 	ctx workflow.Context,
 	input RunInput,
 	runID uuid.UUID,
+	stageRunID uuid.UUID,
 	current string,
 	cmd TransitionCommand,
+	gate string,
 	sequence int64,
 ) {
 	key := fmt.Sprintf("%s:%d:cmd_rejected", runID, sequence)
@@ -535,11 +578,47 @@ func auditRejectedCommand(
 		IdempotencyKey: key,
 		ResourceID:     runID.String(),
 		Details: map[string]any{
-			"run_id": runID.String(),
-			"from":   current,
-			"to":     cmd.To,
-			"status": "stay_in_state",
-			"reason": "undocumented transition",
+			"run_id":       runID.String(),
+			"stage_run_id": stageRunID.String(),
+			"from":         current,
+			"to":           cmd.To,
+			"status":       "stay_in_state",
+			"actor":        cmd.Actor,
+			"gate":         gate,
+			"reason":       "undocumented transition",
+		},
+	})
+}
+
+// auditDeadlineExceeded writes the audit record for a feedback deadline that
+// expired without a trigger. The run stays in the scheduled state (contract
+// stay_in_state semantics); this is not an escalation policy — escalation is
+// tracked in #40.
+func auditDeadlineExceeded(
+	ctx workflow.Context,
+	input RunInput,
+	runID uuid.UUID,
+	stageRunID uuid.UUID,
+	current string,
+	t statemachine.Transition,
+	sequence int64,
+) {
+	key := fmt.Sprintf("%s:%d:deadline", runID, sequence)
+	recordAudit(ctx, audit.Event{
+		WorkspaceID:    input.WorkspaceID,
+		ActorID:        sdkaudit.SystemActor("run_workflow"),
+		Action:         "run_status_changed",
+		IdempotencyKey: key,
+		ResourceID:     runID.String(),
+		Details: map[string]any{
+			"run_id":       runID.String(),
+			"stage_run_id": stageRunID.String(),
+			"from":         current,
+			"to":           t.To,
+			"status":       "stay_in_state",
+			"actor":        sdkaudit.SystemActor("scheduled"),
+			"gate":         t.Gate,
+			"reason":       "stage deadline exceeded",
 		},
 	})
 }
@@ -565,6 +644,11 @@ func resolveActor(t statemachine.Transition, input RunInput) string {
 
 // producerState finds the state whose outgoing transition leads to reviewState.
 // It is used for the return-to-sender path (AC2).
+//
+// Determinism note: the contract guarantees at most one incoming edge per
+// review state, so "first matching To" is deterministic. If the contract is
+// ever extended with multi-incoming review states, this resolution must be
+// revisited (reviewer nit on PR #176).
 func producerState(contract *statemachine.Contract, reviewState string) (string, bool) {
 	for _, t := range contract.Transitions {
 		if t.To == reviewState {

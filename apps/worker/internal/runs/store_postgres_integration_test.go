@@ -53,6 +53,35 @@ func TestPostgresStoreRunLifecycle(t *testing.T) {
 	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM runs WHERE workspace_id = $1`, ws).Scan(&runCount))
 	assert.Equal(t, 1, runCount)
 
+	// ── specs_snapshot is pinned once and never rewritten ──────
+	// ADR-027 point 6: the first CreateRun is the only writer of
+	// runs.specs_snapshot; a retry with a different snapshot must not
+	// change the pinned value (ON CONFLICT (id) DO NOTHING).
+	pinned, err := store.CreateRun(ctx, CreateRunParams{
+		WorkspaceID: ws, IdempotencyKey: "command-snapshot", Name: "Snapshot run",
+		SpecsSnapshot: []byte(`{"contract":"1.0","specs":["a","b"]}`),
+	})
+	require.NoError(t, err)
+	require.True(t, pinned.Created)
+	// JSONB normalizes formatting (key order, spacing), so compare semantically.
+	require.JSONEq(t, `{"contract":"1.0","specs":["a","b"]}`, string(pinned.Run.SpecsSnapshot))
+
+	retry, err := store.CreateRun(ctx, CreateRunParams{
+		WorkspaceID: ws, IdempotencyKey: "command-snapshot", Name: "Snapshot run (retry)",
+		SpecsSnapshot: []byte(`{"contract":"2.0","specs":["drifted"]}`),
+	})
+	require.NoError(t, err)
+	assert.False(t, retry.Created, "a repeated key must not insert a duplicate")
+	assert.Equal(t, pinned.Run.ID, retry.Run.ID)
+	assert.JSONEq(t, `{"contract":"1.0","specs":["a","b"]}`, string(retry.Run.SpecsSnapshot),
+		"the retried snapshot must not overwrite the pinned one")
+
+	var storedSnapshot []byte
+	require.NoError(t, pool.QueryRow(ctx,
+		`SELECT specs_snapshot::text FROM runs WHERE id = $1`, pinned.Run.ID).Scan(&storedSnapshot))
+	assert.JSONEq(t, `{"contract":"1.0","specs":["a","b"]}`, string(storedSnapshot),
+		"the persisted column must still hold the first pinned snapshot")
+
 	// ── Guarded update: accepted ──────────────────────────────
 	accepted, err := store.UpdateRunStatus(ctx, UpdateRunStatusParams{
 		WorkspaceID: ws, RunID: first.Run.ID,

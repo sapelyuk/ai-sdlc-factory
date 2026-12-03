@@ -134,8 +134,17 @@ Escalation to human when:
 | `max_cost_usd` per TaskRun | 3.0 |
 | `max_wall_minutes` per TaskRun | 45 |
 | `deadline` per StageRun | 24 hours |
+| `max_conflict_rereads` per transition (ADR-027 §2) | 3 |
 
 The idempotency cache (ADR-026) supports circuit-breaker recovery: when a transient provider failure triggers a retry, the cache ensures the provider is not double-billed (LLM) or the side effect not duplicated (Tool). See `SYSTEM_DESIGN.md` §8.5, §11.1.
+
+Two of these breakers do not by themselves escalate to a human:
+
+- A gate rejection records a `stay_in_state` audit record and starts a rework
+  child; escalation happens only when `max_rounds` is exceeded (§6).
+- A StageRun `deadline` that expires while the run waits for evidence records a
+  `stay_in_state` audit record (`reason = "stage deadline exceeded"`) and stops
+  waiting; it is not an escalation policy and does not change `runs.status`.
 
 ## 8. Risk levels and autonomy
 
@@ -156,26 +165,31 @@ The state machine is persisted in `runs.status` with a single writer
 (`RunWorkflow`, ADR-027). A transition is a guarded
 `UPDATE runs SET status = $to WHERE id = $1 AND status = $from`: a zero-row
 result is a conflict, the workflow re-reads the run and re-evaluates instead of
-retrying the same write.
+retrying the same write. Re-reads are bounded to 3 (ADR-027 §2); an unresolved
+conflict fails the workflow and is escalated to a human (issue #40).
 
-- `runs.outcome` (`running`, `succeeded`, `failed`, `cancelled`) records how the
-  run ended and is separate from `runs.status`; the 15-state CHECK is not
-  extended.
 - Every accepted transition appends an `audit_log` row with action
-  `run_status_changed` and details `{run_id, stage_run_id, from, to, actor,
-  gate, reason}`, and publishes `RUN_EVENT_TYPE_STAGE_TRANSITION` to the
+  `run_status_changed` and details `{run_id, stage_run_id, from, to, status,
+  actor, gate, reason}`, and publishes `RUN_EVENT_TYPE_STAGE_TRANSITION` to the
   `AI_SDLC_FACTORY_RUN_EVENTS` JetStream stream (subject
   `ai-sdlc-factory.runs.<run_id>.events`). The idempotency key of both writes is
-  `<run_id>:<transition sequence>`.
+  `<run_id>:<transition sequence>`. The sequence is a one-based ordinal,
+  incremented before each record — including the `stay_in_state` records below —
+  so two rejections of the same state never share a key.
+- A gate rejection or an expired StageRun deadline does not move the run; it
+  appends a `stay_in_state` record (`from == to`, `status = "stay_in_state"`)
+  with the same field set and a `:rejected` / `:deadline` key suffix.
 - `stage_runs` is 1:1 with the 15 states; `(run_id, status)` is not unique
   because the Monitoring → Research feedback loop may repeat a state.
-- `runs.specs_snapshot` pins the versions of section 9 at run start.
+- `runs.specs_snapshot` pins the versions of section 9 at run start and is
+  immutable: a replayed create command returns the existing run without
+  overwriting the pinned snapshot (ADR-027 §6).
 
 ## Document changes
 
 | Version | Date | Changes |
 |---|---|---|
-| 1.3 | 28.11.2026 | Added section 10: run persistence, guarded transitions, audit and event contract (ADR-027) |
+| 1.4 | 03.12.2026 | Section 10: bounded conflict re-reads, one-based transition sequence, stay_in_state records; section 7: max_conflict_rereads breaker and non-escalating deadline/rejection semantics (ADR-027) |
 | 1.2 | 26.11.2026 | Completed section 3 with all 15 transitions and linked it to the machine-readable contract |
 | 1.1 | 16.10.2026 | Added conformance_ok, semantic_valid gates |
 | 1.0 | 16.10.2026 | Initial specification |
