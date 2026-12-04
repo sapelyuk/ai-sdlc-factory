@@ -472,6 +472,54 @@ func (s *ChainSuite) TestRejectedPackageWithoutSource() {
 	s.Contains(err.Error(), "no source agent to return to")
 }
 
+// TestChainTaskRunID_UsedForFirstStep verifies issue #136 AC1: when
+// ChainInput.TaskRunID is set it is used as the ID of the first chain step
+// (chainStep == 0), while subsequent steps generate their own IDs (a chain is
+// several task runs by design). It is a unit test of runChainTaskRun through
+// ChainWorkflow with the TaskRun child mocked and its input captured.
+func (s *ChainSuite) TestChainTaskRunID_UsedForFirstStep() {
+	team := chainTeam(handoff.TopologyOrchestrated)
+	const callerTaskRunID = "0190f0e0-0000-7000-8000-0000000000aa"
+	s.mockTaskRun(
+		&TaskRunResult{Handoff: chainPkg("Architecture ready", "agent-architect"), TotalCostUSD: 0.01},
+		&TaskRunResult{Handoff: chainPkg("Plan approved", "agent-pm"), TotalCostUSD: 0.02},
+	)
+
+	s.env.ExecuteWorkflow(ChainWorkflow, s.chainInput(team, func(in *ChainInput) {
+		in.InitialAgentID = "agent-architect"
+		in.TaskRunID = callerTaskRunID
+	}))
+	s.True(s.env.IsWorkflowCompleted())
+	s.NoError(s.env.GetWorkflowError())
+
+	s.Require().Len(s.taskRunInputs, 2)
+	// Step 0 reuses the caller-tracked TaskRunID verbatim.
+	s.Equal(callerTaskRunID, s.taskRunInputs[0].TaskRunID)
+	// Step 1 generates its own distinct ID; it must not reuse the caller ID and
+	// must not be empty.
+	s.NotEmpty(s.taskRunInputs[1].TaskRunID)
+	s.NotEqual(callerTaskRunID, s.taskRunInputs[1].TaskRunID)
+}
+
+// TestChainTaskRunID_BackwardCompatEmpty verifies issue #136 backward
+// compatibility: an empty ChainInput.TaskRunID keeps the previous behavior —
+// the first step generates its own ID via SideEffect (a valid, non-empty UUID).
+func (s *ChainSuite) TestChainTaskRunID_BackwardCompatEmpty() {
+	team := chainTeam(handoff.TopologyOrchestrated)
+	s.mockTaskRun(&TaskRunResult{Handoff: chainPkg("Design reviewed", "agent-pm"), TotalCostUSD: 0.03})
+
+	s.env.ExecuteWorkflow(ChainWorkflow, s.chainInput(team))
+	s.True(s.env.IsWorkflowCompleted())
+	s.NoError(s.env.GetWorkflowError())
+
+	s.Require().Len(s.taskRunInputs, 1)
+	// Empty input TaskRunID: the step ID is generated, not empty and a valid
+	// UUID (the SideEffect path is unchanged).
+	s.NotEmpty(s.taskRunInputs[0].TaskRunID)
+	_, err := uuid.Parse(s.taskRunInputs[0].TaskRunID)
+	s.NoError(err, "generated task run id must be a UUID")
+}
+
 // TestChainInput_DefaultChainLength guards the default loop bound.
 func TestDefaultMaxChainLength(t *testing.T) {
 	if DefaultMaxChainLength != 5 {

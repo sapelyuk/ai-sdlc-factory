@@ -73,7 +73,12 @@ func sdlcSingleAgentTeam() *handoff.TeamConfig {
 func (s *SDLCWorkflowSuite) TestSDLCWorkflow_NoGate_BackwardCompat() {
 	// Mock TaskRunWorkflow as child: return a valid handoff.
 	expectedHandoff := sdlcPkg("SDLC done")
+	var capturedTaskInput *TaskRunInput
 	s.env.OnWorkflow(TaskRunWorkflow, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
+			in := args.Get(1).(TaskRunInput)
+			capturedTaskInput = &in
+		}).
 		Return(&TaskRunResult{Handoff: expectedHandoff, TotalCostUSD: 0.01}, nil).Once()
 
 	// Register ChainWorkflow as an optional trap. The no-gate path must never
@@ -116,6 +121,11 @@ func (s *SDLCWorkflowSuite) TestSDLCWorkflow_NoGate_BackwardCompat() {
 	// the workflow mock registry, so it is the assertion that actually fails
 	// when a child workflow is started (issue #135 review blocker).
 	s.env.AssertWorkflowNotCalled(s.T(), "ChainWorkflow", mock.Anything, mock.Anything)
+
+	// AC5 (issue #136): the non-gated path passes the caller TaskRunID directly
+	// to TaskRunWorkflow. This pins the unchanged non-gated behavior.
+	s.Require().NotNil(capturedTaskInput, "TaskRunWorkflow must have been called")
+	s.Equal("sdlc-nogate-1", capturedTaskInput.TaskRunID)
 }
 
 // TestSDLCWorkflow_WithGate_GoesThroughChainWorkflow verifies that when Gate
@@ -180,6 +190,9 @@ func (s *SDLCWorkflowSuite) TestSDLCWorkflow_WithGate_GoesThroughChainWorkflow()
 	s.Require().NotNil(capturedInput, "ChainWorkflow must have been called")
 	s.Equal("run-1", capturedInput.RunID)
 	s.Equal("task-1", capturedInput.TaskID)
+	// The caller-tracked TaskRunID is propagated into ChainInput so the gated
+	// path keeps the run attribution (issue #136).
+	s.Equal("sdlc-gate-1", capturedInput.TaskRunID)
 	s.Equal("agent-dev", capturedInput.InitialAgentID)
 	s.Equal("implement feature", capturedInput.TaskDescription)
 	s.Require().NotNil(capturedInput.Gate)
