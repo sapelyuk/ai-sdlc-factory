@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 )
 
 // Config holds all worker configuration.
@@ -41,6 +42,11 @@ type Config struct {
 
 	// DefaultMaxSteps is the per-task budget steps limit.
 	DefaultMaxSteps int
+
+	// SDLCContractPath is the filesystem path to the SDLC transition table
+	// JSON file. An empty value falls back to the default location in the
+	// packages/contracts directory (issue #169, Stage 3).
+	SDLCContractPath string
 }
 
 // Default budget limits match Role.limits for backend-developer
@@ -73,6 +79,7 @@ func Load() (*Config, error) {
 		KnowledgeURL:      env("KNOWLEDGE_URL", "http://knowledge:8020"),
 		DefaultMaxCostUSD: maxCost,
 		DefaultMaxSteps:   maxSteps,
+		SDLCContractPath:  env("SDLC_CONTRACT_PATH", ""),
 	}, nil
 }
 
@@ -105,4 +112,22 @@ func envFloat(key string, fallback float64) (float64, error) {
 		return 0, fmt.Errorf("%s: %w", key, err)
 	}
 	return v, nil
+}
+
+// defaultContractPath is the fallback path to the SDLC transition table.
+// The worker Dockerfile copies the contract to
+// /app/packages/contracts/state-machine/sdlc_transitions.json and the runtime
+// working directory is /app, so this relative path resolves inside the image.
+// Outside Docker it resolves from the repository working directory
+// (issue #169, Stage 3).
+const defaultContractPath = "packages/contracts/state-machine/sdlc_transitions.json"
+
+// ContractPath returns the path to the SDLC transition table JSON. If
+// SDLCContractPath is set, that value wins; otherwise it falls back to
+// defaultContractPath (issue #169, Stage 3).
+func (c *Config) ContractPath() string {
+	if strings.TrimSpace(c.SDLCContractPath) != "" {
+		return c.SDLCContractPath
+	}
+	return defaultContractPath
 }

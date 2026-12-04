@@ -2,6 +2,7 @@ package runs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -55,19 +56,28 @@ const taskRunColumns = `id, stage_run_id, workspace_id, name, agent_id, status,
 	completed_at, created_at, updated_at`
 
 // CreateRun inserts a run in status "idea" with outcome "running".
+//
+// specs_snapshot is written here and nowhere else (ADR-027 point 6): the
+// ON CONFLICT (id) DO NOTHING below makes the first create the only writer, so
+// a retried or restarted run keeps the snapshot its first attempt pinned.
 func (s *PostgresStore) CreateRun(ctx context.Context, params CreateRunParams) (CreateRunResult, error) {
 	if err := validateCreateRun(params); err != nil {
 		return CreateRunResult{}, err
 	}
 	id := RunID(params.WorkspaceID, params.IdempotencyKey)
+	// A nil argument stores NULL; an empty slice would be rejected by JSONB.
+	var specs any
+	if len(params.SpecsSnapshot) > 0 {
+		specs = params.SpecsSnapshot
+	}
 	var out CreateRunResult
 	err := s.inTenant(ctx, params.WorkspaceID, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
-			INSERT INTO runs (id, workspace_id, name, status, outcome)
-			VALUES ($1, $2, $3, $4, $5)
+			INSERT INTO runs (id, workspace_id, name, status, outcome, specs_snapshot)
+			VALUES ($1, $2, $3, $4, $5, $6)
 			ON CONFLICT (id) DO NOTHING`,
 			id, params.WorkspaceID, params.Name,
-			string(RunStatusIdea), string(OutcomeRunning))
+			string(RunStatusIdea), string(OutcomeRunning), specs)
 		if err != nil {
 			return err
 		}
@@ -430,6 +440,11 @@ func validateCreateRun(params CreateRunParams) error {
 	}
 	if err := validateName("run", params.Name, 256); err != nil {
 		return err
+	}
+	// JSONB rejects a malformed document at the driver level with an opaque
+	// database error; the snapshot is caller-supplied, so it is checked here.
+	if len(params.SpecsSnapshot) > 0 && !json.Valid(params.SpecsSnapshot) {
+		return fmt.Errorf("runs: create run: specs_snapshot is not valid JSON: %w", ErrInvalidParams)
 	}
 	return nil
 }

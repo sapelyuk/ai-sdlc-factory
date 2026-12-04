@@ -92,6 +92,7 @@ func main() {
 	w.RegisterWorkflow(wf.TaskRunWorkflow)
 	w.RegisterWorkflow(wf.ChainWorkflow)
 	w.RegisterWorkflow(wf.SDLCWorkflow)
+	w.RegisterWorkflow(wf.RunWorkflow)
 
 	// Register activities.
 	stepActivity := activity.NewAgentStepActivity(executor)
@@ -155,6 +156,15 @@ func main() {
 	})
 	w.RegisterActivityWithOptions(activity.NewPublishRunEventActivity(publisher).Execute, temporalactivity.RegisterOptions{
 		Name: wf.PublishRunEventActivityName,
+	})
+
+	// Stage 3 (issue #169): load the SDLC contract from the workspace store
+	// and re-read a run on optimistic-lock conflicts.
+	w.RegisterActivityWithOptions(activity.NewLoadSDLCContractActivity(cfg.ContractPath()).Execute, temporalactivity.RegisterOptions{
+		Name: wf.LoadSDLCContractActivityName,
+	})
+	w.RegisterActivityWithOptions(activity.NewGetRunActivity(runStore).Execute, temporalactivity.RegisterOptions{
+		Name: wf.GetRunActivityName,
 	})
 
 	// Start health-check server in background.

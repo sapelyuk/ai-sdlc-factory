@@ -116,9 +116,11 @@ func Subject(runID string) (string, error) {
 }
 
 // TransitionIDKey is the idempotency key of one transition: the run ID plus
-// the transition sequence. The sequence is the zero-based ordinal of the
+// the transition sequence. The sequence is the one-based ordinal of the
 // transition in the run lifecycle and is owned by the workflow (Stage 3): it
-// is what distinguishes two identical from/to pairs across feedback cycles.
+// starts at 0 and is incremented before each record is written, so the first
+// transition carries 1. It is what distinguishes two identical from/to pairs
+// across feedback cycles.
 func TransitionIDKey(runID string, sequence int64) string {
 	return fmt.Sprintf("%s:%d", runID, sequence)
 }

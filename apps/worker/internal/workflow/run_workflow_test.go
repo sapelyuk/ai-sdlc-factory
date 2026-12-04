@@ -1,0 +1,882 @@
+package workflow
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/suite"
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/workflow"
+
+	workeract "github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/activity"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/audit"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/gates"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/handoff"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/statemachine"
+	sdkaudit "github.com/sapelyuk/ai-sdlc-factory/packages/sdk-go/audit"
+)
+
+// fullContractPath resolves the canonical SDLC contract file from the repo root.
+func fullContractPath() string {
+	_, thisFile, _, _ := runtime.Caller(0)
+	root := filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", "..", "..", ".."))
+	return filepath.Join(root, "packages", "contracts", "state-machine", "sdlc_transitions.json")
+}
+
+// minimalContract is a small contract for fast unit tests (AC1 path).
+const minimalContract = `{
+	"version": "1.0",
+	"states": [
+		{"id": "idea", "label": "Idea"},
+		{"id": "research", "label": "Research"},
+		{"id": "requirements", "label": "Requirements"},
+		{"id": "requirements_review", "label": "RequirementsReview"},
+		{"id": "design", "label": "Design"}
+	],
+	"transitions": [
+		{"id": "3.1", "from": "idea", "to": "research", "initiator": "run_workflow", "gate": null, "condition": "captured", "error": {"status": "stay_in_state", "audit": true, "escalation": "none"}},
+		{"id": "3.2", "from": "research", "to": "requirements", "initiator": "run_workflow", "gate": null, "condition": "findings", "error": {"status": "stay_in_state", "audit": true, "escalation": "none"}},
+		{"id": "3.3", "from": "requirements", "to": "requirements_review", "initiator": "run_workflow", "gate": null, "condition": "prd", "error": {"status": "stay_in_state", "audit": true, "escalation": "none"}},
+		{"id": "3.4", "from": "requirements_review", "to": "design", "initiator": "human_approval", "gate": "requirements_approved", "condition": "approved", "error": {"status": "stay_in_state", "audit": true, "escalation": "none"}}
+	]
+}`
+
+type RunWorkflowSuite struct {
+	suite.Suite
+	testsuite.WorkflowTestSuite
+	env               *testsuite.TestWorkflowEnvironment
+	auditEvents       *mockAuditActivity
+	contractJSON      []byte
+	createRunOut      workeract.CreateRunOutput
+	createRunIn       workeract.CreateRunInput
+	updateCalls       []workeract.UpdateRunStatusInput
+	updateErrOnFirst  bool
+	updateErrCount    int
+	updateConflictAll bool
+	getRunStatus      string
+	gateApproved      bool
+	gateReason        string
+	childInputs       []TaskRunInput
+	childIDs          []string
+	stageRunCalls     []workeract.CreateStageRunInput
+	stageRunIDs       map[string]string
+}
+
+func TestRunWorkflowSuite(t *testing.T) {
+	suite.Run(t, new(RunWorkflowSuite))
+}
+
+// TestAgentStatesInvariant pins the agent-state set against an explicitly
+// enumerated list. The set is NOT derived from the contract: the SDLC contract
+// does not yet carry an "executed by agent" attribute, so widening the set (or
+// renaming a status) must turn into a failing test here rather than a silent
+// behaviour change. Owner-approved follow-up: extend the contract schema with
+// that attribute (reviewer finding M5 on PR #176).
+func TestAgentStatesInvariant(t *testing.T) {
+	want := map[string]bool{
+		"idea": true, "research": true, "requirements": true, "design": true,
+		"architecture": true, "planning": true, "in_dev": true,
+		"code_review": true, "qa": true,
+	}
+	if len(agentStates) != len(want) {
+		t.Errorf("agentStates has %d entries, want %d: %v", len(agentStates), len(want), agentStates)
+	}
+	for k := range want {
+		if !agentStates[k] {
+			t.Errorf("agentStates must contain %q", k)
+		}
+	}
+	for k := range agentStates {
+		if !want[k] {
+			t.Errorf("agentStates must not contain %q", k)
+		}
+	}
+}
+
+func (s *RunWorkflowSuite) SetupTest() {
+	s.env = s.NewTestWorkflowEnvironment()
+	s.auditEvents = &mockAuditActivity{}
+	s.contractJSON = []byte(minimalContract)
+	s.createRunOut = workeract.CreateRunOutput{
+		RunID:  "a1b2c3d4-0000-4000-8000-000000000001",
+		Status: "idea",
+	}
+	s.getRunStatus = "design"
+	s.gateApproved = true
+	s.updateCalls = nil
+	s.updateErrOnFirst = false
+	s.updateErrCount = 0
+	s.updateConflictAll = false
+	s.childInputs = nil
+	s.childIDs = nil
+	s.stageRunCalls = nil
+	s.stageRunIDs = map[string]string{}
+
+	s.registerActivities()
+	s.registerChildWorkflow()
+	s.env.RegisterWorkflow(RunWorkflow)
+}
+
+func (s *RunWorkflowSuite) registerChildWorkflow() {
+	s.env.RegisterWorkflowWithOptions(func(ctx workflow.Context, in TaskRunInput) (*TaskRunResult, error) {
+		s.childInputs = append(s.childInputs, in)
+		s.childIDs = append(s.childIDs, workflow.GetInfo(ctx).WorkflowExecution.ID)
+		return &TaskRunResult{
+			Handoff: &handoff.HandoffPackage{
+				Goal:                 "done",
+				ContextRefs:          []string{"sem://p/1"},
+				AcceptanceCriteria:   []string{"ok"},
+				ExpectedOutputSchema: json.RawMessage(`{"type":"object"}`),
+				Metadata:             &handoff.HandoffMetadata{SourceAgentID: "agent-1"},
+			},
+		}, nil
+	}, workflow.RegisterOptions{Name: "TaskRunWorkflow"})
+}
+
+func (s *RunWorkflowSuite) registerActivities() {
+	s.env.RegisterActivityWithOptions(s.auditEvents.Execute, activity.RegisterOptions{
+		Name: AuditRecordActivityName,
+	})
+	s.env.RegisterActivityWithOptions(func(_ context.Context, _ workeract.LoadSDLCContractInput) (workeract.LoadSDLCContractOutput, error) {
+		return workeract.LoadSDLCContractOutput{ContractJSON: s.contractJSON}, nil
+	}, activity.RegisterOptions{Name: LoadSDLCContractActivityName})
+
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.CreateRunInput) (workeract.CreateRunOutput, error) {
+		s.createRunIn = in
+		out := s.createRunOut
+		if out.RunID == "" {
+			out.RunID = uuid.New().String()
+		}
+		if out.Status == "" {
+			out.Status = "idea"
+		}
+		out.SpecsPinned = len(in.SpecsSnapshot) > 0
+		return out, nil
+	}, activity.RegisterOptions{Name: CreateRunActivityName})
+
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.CreateStageRunInput) (workeract.CreateStageRunOutput, error) {
+		s.stageRunCalls = append(s.stageRunCalls, in)
+		key := fmt.Sprintf("stagerun:%s", in.IdempotencyKey)
+		id := uuid.NewSHA1(uuid.NameSpaceURL, []byte(key)).String()
+		s.stageRunIDs[in.IdempotencyKey] = id
+		return workeract.CreateStageRunOutput{
+			StageRunID: id,
+			Status:     "pending",
+			Created:    true,
+		}, nil
+	}, activity.RegisterOptions{Name: CreateStageRunActivityName})
+
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.UpdateRunStatusInput) (workeract.UpdateRunStatusOutput, error) {
+		s.updateCalls = append(s.updateCalls, in)
+		s.updateErrCount++
+		if s.updateConflictAll {
+			return workeract.UpdateRunStatusOutput{}, temporal.NewNonRetryableApplicationError(
+				"status conflict", "StatusConflict", nil)
+		}
+		if s.updateErrOnFirst && s.updateErrCount == 1 {
+			return workeract.UpdateRunStatusOutput{}, temporal.NewNonRetryableApplicationError(
+				"status conflict", "StatusConflict", nil)
+		}
+		return workeract.UpdateRunStatusOutput{
+			RunID:   in.RunID.String(),
+			Status:  in.To,
+			Applied: true,
+		}, nil
+	}, activity.RegisterOptions{Name: UpdateRunStatusActivityName})
+
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.GetRunInput) (workeract.GetRunOutput, error) {
+		return workeract.GetRunOutput{RunID: in.RunID.String(), Status: s.getRunStatus}, nil
+	}, activity.RegisterOptions{Name: GetRunActivityName})
+
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.GateCheckInput) (workeract.GateCheckOutput, error) {
+		if in.GateName == "requirements_approved" && !s.gateApproved {
+			return workeract.GateCheckOutput{
+				Approved: false,
+				GateType: string(gates.GateTypeAuto),
+				Reason:   s.gateReason,
+			}, nil
+		}
+		return workeract.GateCheckOutput{Approved: true, GateType: string(gates.GateTypeAuto)}, nil
+	}, activity.RegisterOptions{Name: GateCheckActivityName})
+
+	s.env.RegisterActivityWithOptions(func(_ context.Context, _ workeract.ApprovalCreateInput) (workeract.ApprovalCreateOutput, error) {
+		return workeract.ApprovalCreateOutput{ApprovalID: "approval-1"}, nil
+	}, activity.RegisterOptions{Name: ApprovalCreateActivityName})
+	s.env.RegisterActivityWithOptions(func(_ context.Context, _ workeract.ApprovalPollInput) (workeract.ApprovalPollOutput, error) {
+		return workeract.ApprovalPollOutput{Status: string(gates.ApprovalApproved)}, nil
+	}, activity.RegisterOptions{Name: ApprovalPollActivityName})
+	s.env.RegisterActivityWithOptions(func(_ context.Context, _ workeract.ApprovalExpireInput) error { return nil }, activity.RegisterOptions{Name: ApprovalExpireActivityName})
+	s.env.RegisterActivityWithOptions(func(_ context.Context, _ workeract.ApprovalDecideInput) error { return nil }, activity.RegisterOptions{Name: ApprovalDecideActivityName})
+}
+
+func (s *RunWorkflowSuite) runWorkflow(input RunInput) (*RunResult, error) {
+	s.env.ExecuteWorkflow(RunWorkflow, input)
+	if !s.env.IsWorkflowCompleted() {
+		return nil, s.env.GetWorkflowError()
+	}
+	var result *RunResult
+	if err := s.env.GetWorkflowResult(&result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *RunWorkflowSuite) TestAC1_FullPath() {
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:    uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey: "ac1-full-1",
+		Name:           "AC1 full path",
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal("design", result.Status)
+	s.Equal(int64(4), result.Transitions)
+	s.Len(s.updateCalls, 4)
+	s.Equal("idea", s.updateCalls[0].From)
+	s.Equal("research", s.updateCalls[0].To)
+	s.Equal("requirements_review", s.updateCalls[3].From)
+	s.Equal("design", s.updateCalls[3].To)
+}
+
+func (s *RunWorkflowSuite) TestAC2_ReturnToSender() {
+	call := 0
+	// designBeforeSecondPass snapshots how many UpdateRunStatus calls with
+	// to=design existed when the gate was evaluated for the second time. A
+	// rejected first pass must not have applied the transition (reviewer
+	// finding M3 on PR #176).
+	designBeforeSecondPass := 0
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.GateCheckInput) (workeract.GateCheckOutput, error) {
+		if in.GateName == "requirements_approved" {
+			call++
+			if call == 1 {
+				return workeract.GateCheckOutput{
+					Approved: false,
+					GateType: string(gates.GateTypeAuto),
+					Reason:   "needs rework",
+				}, nil
+			}
+			if call == 2 {
+				for _, c := range s.updateCalls {
+					if c.To == "design" {
+						designBeforeSecondPass++
+					}
+				}
+			}
+		}
+		return workeract.GateCheckOutput{Approved: true, GateType: string(gates.GateTypeAuto)}, nil
+	}, activity.RegisterOptions{Name: GateCheckActivityName})
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:    uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey: "ac2-rework-1",
+		Name:           "AC2 return to sender",
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal("design", result.Status)
+
+	// The rejected pass applied no transition: the design update exists only
+	// from the second gate pass onward.
+	s.Equal(0, designBeforeSecondPass,
+		"UpdateRunStatus(to=design) must not be called before the second gate pass")
+	designUpdates := 0
+	for _, c := range s.updateCalls {
+		if c.To == "design" {
+			designUpdates++
+		}
+	}
+	s.Equal(1, designUpdates, "the design transition must be applied exactly once")
+
+	found := false
+	for _, ev := range s.auditEvents.events {
+		if ev.Action == sdkaudit.ActionRunStatusChanged {
+			if ev.Details["status"] == "stay_in_state" && ev.Details["reason"] == "needs rework" {
+				found = true
+			}
+		}
+	}
+	s.True(found, "expected stay_in_state audit for gate rejection")
+
+	// The rework child must actually receive the rejection notes.
+	s.True(s.hasReworkChildWithFeedback("needs rework"),
+		"rework child workflow must receive the rejection notes in IncomingFeedback")
+}
+
+// hasReworkChildWithFeedback reports whether a rework child workflow was
+// started with the given note in its IncomingFeedback.
+func (s *RunWorkflowSuite) hasReworkChildWithFeedback(note string) bool {
+	for _, in := range s.childInputs {
+		for _, f := range in.IncomingFeedback {
+			if f == note {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *RunWorkflowSuite) TestTwoRejectionsDistinctChildIDs() {
+	// Two rejections of the same review transition must produce two distinct
+	// child workflow IDs (rework) and two distinct audit records with
+	// different idempotency keys (reviewer finding M1 on PR #176).
+	call := 0
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.GateCheckInput) (workeract.GateCheckOutput, error) {
+		if in.GateName == "requirements_approved" {
+			call++
+			if call <= 2 {
+				return workeract.GateCheckOutput{
+					Approved: false,
+					GateType: string(gates.GateTypeAuto),
+					Reason:   fmt.Sprintf("rejection %d", call),
+				}, nil
+			}
+			// Third evaluation must not happen; fail loudly if it does.
+			return workeract.GateCheckOutput{}, temporal.NewNonRetryableApplicationError(
+				"unexpected third gate evaluation", "ApplicationError", nil)
+		}
+		return workeract.GateCheckOutput{Approved: true, GateType: string(gates.GateTypeAuto)}, nil
+	}, activity.RegisterOptions{Name: GateCheckActivityName})
+
+	_, _ = s.runWorkflow(RunInput{
+		WorkspaceID:    uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey: "m1-two-rejections-1",
+		Name:           "M1 two rejections distinct child IDs",
+	})
+
+	// 1) Two distinct rework child workflow IDs.
+	reworkIDs := s.reworkChildIDs()
+	s.Len(reworkIDs, 2, "two rejections → two rework child workflows")
+	s.NotEqual(reworkIDs[0], reworkIDs[1],
+		"rework child IDs must be distinct per rejection")
+
+	// 2) Two distinct audit records (not deduped) with status stay_in_state.
+	rejectAudits := s.rejectAudits()
+	s.Len(rejectAudits, 2, "two rejections → two audit records")
+	s.NotEqual(rejectAudits[0].IdempotencyKey, rejectAudits[1].IdempotencyKey,
+		"audit idempotency keys must be distinct per rejection")
+
+	// 3) The run stays in review state: no UpdateRunStatus(to=design)
+	//    was applied during the rejections.
+	for _, c := range s.updateCalls {
+		s.NotEqual("design", c.To,
+			"UpdateRunStatus(to=design) must not be applied while rejections are in progress")
+	}
+}
+
+// reworkChildIDs returns the Temporal workflow IDs of children started with
+// feedback attached — the return-to-sender (rework) children, as opposed to the
+// plain per-state agent children.
+func (s *RunWorkflowSuite) reworkChildIDs() []string {
+	var ids []string
+	for i, in := range s.childInputs {
+		if len(in.IncomingFeedback) > 0 && i < len(s.childIDs) {
+			ids = append(ids, s.childIDs[i])
+		}
+	}
+	return ids
+}
+
+// rejectAudits returns the stay_in_state audit records produced by gate
+// rejections (reason prefixed "rejection").
+func (s *RunWorkflowSuite) rejectAudits() []audit.Event {
+	var audits []audit.Event
+	for _, ev := range s.auditEvents.events {
+		if ev.Action != sdkaudit.ActionRunStatusChanged {
+			continue
+		}
+		if st, ok := ev.Details["status"].(string); !ok || st != "stay_in_state" {
+			continue
+		}
+		if reason, ok := ev.Details["reason"].(string); ok && strings.HasPrefix(reason, "rejection") {
+			audits = append(audits, ev)
+		}
+	}
+	return audits
+}
+
+// TestRejectionAuditFullFields asserts the gate-rejection audit record carries
+// the full ADR-027 point 4 field set and that stage_run_id is the StageRun of
+// the state the run stayed in (reviewer finding M2 on PR #176).
+func (s *RunWorkflowSuite) TestRejectionAuditFullFields() {
+	call := 0
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.GateCheckInput) (workeract.GateCheckOutput, error) {
+		if in.GateName == "requirements_approved" {
+			call++
+			if call == 1 {
+				return workeract.GateCheckOutput{
+					Approved: false,
+					GateType: string(gates.GateTypeAuto),
+					Reason:   "missing acceptance criteria",
+				}, nil
+			}
+		}
+		return workeract.GateCheckOutput{Approved: true, GateType: string(gates.GateTypeAuto)}, nil
+	}, activity.RegisterOptions{Name: GateCheckActivityName})
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:    uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey: "m2-audit-1",
+		Name:           "M2 rejection audit full details",
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+
+	var rejected *audit.Event
+	for i := range s.auditEvents.events {
+		ev := s.auditEvents.events[i]
+		if ev.Action == sdkaudit.ActionRunStatusChanged && ev.Details["reason"] == "missing acceptance criteria" {
+			rejected = &ev
+		}
+	}
+	s.Require().NotNil(rejected, "gate rejection must be audited")
+
+	for _, field := range []string{"run_id", "stage_run_id", "from", "to", "actor", "gate", "reason"} {
+		v, ok := rejected.Details[field]
+		s.Truef(ok, "rejection audit must contain %q", field)
+		s.NotEmptyf(v, "rejection audit field %q must not be empty", field)
+	}
+	s.Equal("requirements_review", rejected.Details["from"])
+	s.Equal("design", rejected.Details["to"])
+	s.Equal("requirements_approved", rejected.Details["gate"])
+	s.Equal("stay_in_state", rejected.Details["status"])
+
+	// stage_run_id must be the StageRun created for requirements_review.
+	runID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("ai-sdlc-factory:run:m2-audit-1"))
+	key := fmt.Sprintf("%s:%s:%d", runID, "requirements_review", 1)
+	s.Equal(s.stageRunIDs[key], rejected.Details["stage_run_id"],
+		"stage_run_id must be the StageRun of the state the run stayed in")
+}
+
+func (s *RunWorkflowSuite) TestAC3_FeedbackLoop() {
+	// monitoring → research → monitoring, both scheduled, so the feedback
+	// budget (max one cycle) is the only thing that stops the loop.
+	s.contractJSON = []byte(`{
+		"version":"1.0",
+		"states":[{"id":"monitoring"},{"id":"research"}],
+		"transitions":[
+			{"id":"3.14","from":"monitoring","to":"research","initiator":"scheduled","gate":null,"condition":"feedback task","error":{"status":"stay_in_state","audit":true,"escalation":"none"}},
+			{"id":"3.99","from":"research","to":"monitoring","initiator":"scheduled","gate":null,"condition":"report","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}
+		]
+	}`)
+	s.createRunOut.Status = "monitoring"
+
+	// Trigger the monitoring → research feedback cycle.
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{
+			To:    "research",
+			Actor: "scheduler",
+		})
+	}, 1*time.Millisecond)
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:       uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey:    "ac3-feedback-1",
+		Name:              "AC3 feedback loop",
+		MaxFeedbackCycles: 1,
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	// One feedback cycle applied (monitoring → research), the second scheduled
+	// transition is refused by the budget guard, so the run stops in research.
+	s.Equal("research", result.Status)
+	s.Equal(int64(1), result.Transitions)
+	s.Len(s.updateCalls, 1)
+	s.Equal("monitoring", s.updateCalls[0].From)
+	s.Equal("research", s.updateCalls[0].To)
+
+	// AC3 run identity (reviewer finding M4): the feedback cycle reuses the
+	// same run — never a new one. The workflow derives the run UUID from the
+	// idempotency key, so the expected identity is that UUIDv5.
+	wantRunID := uuid.NewSHA1(uuid.NameSpaceURL,
+		[]byte("ai-sdlc-factory:run:ac3-feedback-1")).String()
+	s.Equal(wantRunID, result.RunID, "the run must keep its identity across the feedback cycle")
+	for _, c := range s.updateCalls {
+		s.Equal(wantRunID, c.RunID.String(),
+			"every transition of the feedback cycle must target the same run_id")
+	}
+	for _, c := range s.stageRunCalls {
+		s.Equal(wantRunID, c.RunID.String(),
+			"every stage run of the feedback cycle must belong to the same run_id")
+	}
+}
+
+// TestAC3_SecondCycleResearchStageRun asserts the feedback cycle creates a new
+// StageRun for the re-entered Research state under the same run_id, instead of
+// reusing the first-cycle row or starting a new run (reviewer finding M4).
+func (s *RunWorkflowSuite) TestAC3_SecondCycleResearchStageRun() {
+	s.contractJSON = []byte(`{
+		"version":"1.0",
+		"states":[{"id":"monitoring"},{"id":"research"}],
+		"transitions":[
+			{"id":"3.14","from":"monitoring","to":"research","initiator":"scheduled","gate":null,"condition":"feedback task","error":{"status":"stay_in_state","audit":true,"escalation":"none"}},
+			{"id":"3.99","from":"research","to":"monitoring","initiator":"scheduled","gate":null,"condition":"report","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}
+		]
+	}`)
+	s.createRunOut.Status = "monitoring"
+
+	// Two feedback triggers: monitoring → research, then research → monitoring.
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{
+			To: "research", Actor: "scheduler",
+		})
+	}, 1*time.Millisecond)
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{
+			To: "monitoring", Actor: "scheduler",
+		})
+	}, 2*time.Millisecond)
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:       uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey:    "ac3-stage-1",
+		Name:              "AC3 second cycle stage run",
+		MaxFeedbackCycles: 2,
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal("monitoring", result.Status)
+	s.Equal(int64(2), result.Transitions)
+
+	wantRunID := uuid.NewSHA1(uuid.NameSpaceURL,
+		[]byte("ai-sdlc-factory:run:ac3-stage-1"))
+
+	// The monitoring stage of the first cycle comes first, then a NEW
+	// Research stage run for the re-entered state.
+	s.Require().Len(s.stageRunCalls, 2)
+	s.Equal("monitoring", s.stageRunCalls[0].Name)
+	s.Equal("research", s.stageRunCalls[1].Name)
+	s.Equal(wantRunID, s.stageRunCalls[0].RunID)
+	s.Equal(wantRunID, s.stageRunCalls[1].RunID,
+		"the second-cycle Research stage must belong to the same run_id")
+	s.NotEqual(s.stageRunCalls[0].IdempotencyKey, s.stageRunCalls[1].IdempotencyKey,
+		"a re-entered state must get a fresh stage run idempotency key")
+	s.NotEqual(s.stageRunIDs[s.stageRunCalls[0].IdempotencyKey],
+		s.stageRunIDs[s.stageRunCalls[1].IdempotencyKey])
+}
+
+func (s *RunWorkflowSuite) TestAC3_FeedbackTimeout() {
+	s.contractJSON = []byte(`{
+		"version":"1.0",
+		"states":[{"id":"monitoring"},{"id":"research"}],
+		"transitions":[
+			{"id":"3.14","from":"monitoring","to":"research","initiator":"scheduled","gate":null,"condition":"feedback task","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}
+		]
+	}`)
+	s.createRunOut.Status = "monitoring"
+
+	// No signal is sent: the feedback deadline fires and the run stays put.
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:     uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey:  "ac3-timeout-1",
+		Name:            "AC3 feedback timeout",
+		FeedbackTimeout: 1 * time.Millisecond,
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal("monitoring", result.Status)
+	// The deadline audit consumes one sequence number (ADR-027 §4: incremented
+	// before every record), so Transitions is 1 even though no transition was
+	// applied.
+	s.Equal(int64(1), result.Transitions)
+	s.Empty(s.updateCalls)
+
+	// m2 (reviewer finding on PR #176): the expired stage deadline must be
+	// audited with the stay_in_state semantics of the contract.
+	deadlineCount := 0
+	var deadline *audit.Event
+	for i := range s.auditEvents.events {
+		ev := s.auditEvents.events[i]
+		if reason, ok := ev.Details["reason"].(string); ok && reason == "stage deadline exceeded" {
+			deadlineCount++
+			deadline = &ev
+		}
+	}
+	s.Equal(1, deadlineCount, "exactly one deadline record must be written")
+	s.Require().NotNil(deadline, "expired evidence deadline must be audited")
+	s.Equal("stay_in_state", deadline.Details["status"])
+	s.Equal("monitoring", deadline.Details["from"])
+	s.Equal("research", deadline.Details["to"])
+	runID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("ai-sdlc-factory:run:ac3-timeout-1"))
+	key := fmt.Sprintf("%s:%s:%d", runID, "monitoring", 2)
+	s.Equal(s.stageRunIDs[key], deadline.Details["stage_run_id"],
+		"the deadline audit must reference the StageRun of the waiting state")
+}
+
+func (s *RunWorkflowSuite) TestAC3_FeedbackIllegalThenLegal() {
+	s.contractJSON = []byte(`{
+		"version":"1.0",
+		"states":[{"id":"monitoring"},{"id":"research"}],
+		"transitions":[
+			{"id":"3.14","from":"monitoring","to":"research","initiator":"scheduled","gate":null,"condition":"feedback task","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}
+		]
+	}`)
+	s.createRunOut.Status = "monitoring"
+
+	// Illegal scheduled command is audited and skipped, then a legal one lands.
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{
+			To:    "deploy", // illegal from monitoring
+			Actor: "scheduler",
+		})
+	}, 1*time.Millisecond)
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{
+			To:    "research",
+			Actor: "scheduler",
+		})
+	}, 2*time.Millisecond)
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:     uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey:  "ac3-illegal-1",
+		Name:            "AC3 illegal scheduled command",
+		FeedbackTimeout: 10 * time.Millisecond,
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal("research", result.Status)
+
+	rejected := false
+	for _, ev := range s.auditEvents.events {
+		if ev.Action == sdkaudit.ActionRunStatusChanged &&
+			ev.Details["status"] == "stay_in_state" &&
+			ev.Details["reason"] == "undocumented transition" {
+			rejected = true
+		}
+	}
+	s.True(rejected, "illegal scheduled command must be audited")
+}
+
+func (s *RunWorkflowSuite) TestAC5_IllegalCommand() {
+	// Contract with an external_evidence transition so we can signal.
+	s.contractJSON = []byte(`{
+		"version":"1.0",
+		"states":[{"id":"in_dev"},{"id":"code_review"}],
+		"transitions":[{"id":"3.9","from":"in_dev","to":"code_review","initiator":"external_evidence","gate":"ci_green","condition":"ci green","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]
+	}`)
+	s.createRunOut.Status = "in_dev"
+
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{
+			To:    "idea", // illegal
+			Actor: "user-test",
+		})
+	}, 1*time.Millisecond)
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{
+			To:    "code_review",
+			Actor: "ci-bot",
+			Facts: gates.Facts{"ci_green": true},
+		})
+	}, 2*time.Millisecond)
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:    uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey: "ac5-illegal-1",
+		Name:           "AC5 illegal command",
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal("code_review", result.Status)
+
+	rejected := false
+	for _, ev := range s.auditEvents.events {
+		if ev.Action == sdkaudit.ActionRunStatusChanged {
+			if ev.Details["status"] == "stay_in_state" && ev.Details["reason"] == "undocumented transition" {
+				rejected = true
+			}
+		}
+	}
+	s.True(rejected, "illegal command must be audited")
+}
+
+// TestCmdRejectedDistinctKeysAndFields verifies two MJ-4 findings on PR #176:
+//  1. multiple illegal commands in the same wait produce distinct idempotency
+//     keys (the sequence is consumed on every audit record, not shared);
+//  2. the auditRejectedCommand record carries all 7 ADR-027 fields, and for a
+//     no-gate transition the gate field is an empty string (not omitted).
+func (s *RunWorkflowSuite) TestCmdRejectedDistinctKeysAndFields() {
+	// No-gate external_evidence transition: gate will be "" in the audit record.
+	s.contractJSON = []byte(`{
+		"version":"1.0",
+		"states":[{"id":"in_dev"},{"id":"code_review"}],
+		"transitions":[{"id":"3.9","from":"in_dev","to":"code_review","initiator":"external_evidence","gate":null,"condition":"ci done","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]
+	}`)
+	s.createRunOut.Status = "in_dev"
+
+	// Send three illegal commands, then a legal one.
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{To: "idea", Actor: "user-a"})
+	}, 1*time.Millisecond)
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{To: "deploy", Actor: "user-b"})
+	}, 2*time.Millisecond)
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{To: "qa", Actor: "user-c"})
+	}, 3*time.Millisecond)
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{
+			To: "code_review", Actor: "ci-bot", Facts: gates.Facts{"ci_done": true},
+		})
+	}, 4*time.Millisecond)
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:    uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey: "mj4-cmd-rej-1",
+		Name:           "MJ-4 distinct cmd_rejected keys and field set",
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal("code_review", result.Status)
+
+	// 1) Exactly three cmd_rejected audit records with DISTINCT idempotency keys.
+	var cmdRejections []audit.Event
+	for _, ev := range s.auditEvents.events {
+		if ev.Action == sdkaudit.ActionRunStatusChanged &&
+			ev.Details["status"] == "stay_in_state" &&
+			ev.Details["reason"] == "undocumented transition" {
+			cmdRejections = append(cmdRejections, ev)
+		}
+	}
+	s.Len(cmdRejections, 3, "three illegal commands → three cmd_rejected records")
+	keys := make(map[string]bool)
+	for _, ev := range cmdRejections {
+		s.False(keys[ev.IdempotencyKey],
+			"cmd_rejected keys must be distinct: %s", ev.IdempotencyKey)
+		keys[ev.IdempotencyKey] = true
+	}
+
+	// 2) Each record carries all 7 ADR-027 fields; for this no-gate transition
+	//    gate is "" (empty string is the legitimate value, not absent).
+	requiredFields := []string{"run_id", "stage_run_id", "from", "to", "actor", "gate", "reason"}
+	for _, ev := range cmdRejections {
+		for _, field := range requiredFields {
+			v, ok := ev.Details[field]
+			s.Truef(ok, "cmd_rejected must contain field %q", field)
+			// actor must be non-empty (set by the command sender).
+			if field == "actor" {
+				s.NotEmptyf(v, "cmd_rejected field %q must not be empty", field)
+			}
+		}
+		s.Equal("stay_in_state", ev.Details["status"])
+		s.Equal("in_dev", ev.Details["from"])
+		s.Equal("", ev.Details["gate"], "no-gate transition → gate field is empty string")
+	}
+}
+
+func (s *RunWorkflowSuite) TestConflictReRead() {
+	s.updateErrOnFirst = true
+	s.getRunStatus = "research"
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:    uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey: "conflict-1",
+		Name:           "Conflict re-read",
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.GreaterOrEqual(s.updateErrCount, 2)
+}
+
+// TestConflictRetriesExhausted pins the bounded re-read loop (m1, reviewer
+// finding on PR #176): a conflict that never resolves must fail the workflow
+// visibly after maxConflictRetries re-reads, not degrade silently.
+func (s *RunWorkflowSuite) TestConflictRetriesExhausted() {
+	// A gate-less, agent-less transition keeps the loop on the conflict path
+	// without spawning children, so the bound is the only exit.
+	s.contractJSON = []byte(`{
+		"version":"1.0",
+		"states":[{"id":"requirements_review"},{"id":"design"}],
+		"transitions":[{"id":"3.4","from":"requirements_review","to":"design","initiator":"run_workflow","gate":null,"condition":"approved","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]
+	}`)
+	s.createRunOut.Status = "requirements_review"
+	s.updateConflictAll = true
+	// The re-read keeps reporting the original status, so the same transition
+	// is re-attempted and conflicts again on every pass.
+	s.getRunStatus = "requirements_review"
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:    uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey: "conflict-exhaust-1",
+		Name:           "Conflict retries exhausted",
+	})
+	s.Error(err, "an unresolved conflict must fail the workflow")
+	s.Nil(result)
+	s.Contains(err.Error(), "unresolved after 3 re-reads")
+	// Bounded: maxConflictRetries re-reads plus the conflicting attempts.
+	s.Equal(maxConflictRetries+1, s.updateErrCount,
+		"the workflow must stop after exactly maxConflictRetries re-reads")
+}
+
+func (s *RunWorkflowSuite) TestSnapshotPinning() {
+	snapshot := []byte(`{"contract":"1.0","specs":["a","b"]}`)
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:    uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey: "snapshot-1",
+		Name:           "Snapshot pinning",
+		SpecsSnapshot:  snapshot,
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal(string(snapshot), string(s.createRunIn.SpecsSnapshot))
+}
+
+func (s *RunWorkflowSuite) TestTableDrivenFromJSON() {
+	data, err := os.ReadFile(fullContractPath())
+	s.Require().NoError(err)
+
+	c, err := statemachine.Parse(data)
+	s.Require().NoError(err)
+
+	s.Equal("1.0", c.Version)
+	s.Len(c.States, 15)
+	s.Len(c.Transitions, 15)
+
+	expected := []string{
+		"idea", "research", "requirements", "requirements_review",
+		"design", "architecture", "architecture_review", "planning",
+		"in_dev", "code_review", "qa", "build", "release", "deploy",
+		"monitoring",
+	}
+	for i, id := range expected {
+		s.Equal(id, c.States[i].ID, "state order mismatch at %d", i)
+	}
+
+	for _, st := range c.States {
+		tr, ok := c.Next(st.ID)
+		s.True(ok, "state %s must have outgoing transition", st.ID)
+		s.NotEmpty(tr.ID)
+		s.Equal(st.ID, tr.From)
+	}
+
+	t31, ok := c.Find("idea", "research")
+	s.True(ok)
+	s.Equal(statemachine.InitiatorRunWorkflow, t31.Initiator)
+
+	t34, ok := c.Find("requirements_review", "design")
+	s.True(ok)
+	s.Equal(statemachine.InitiatorHumanApproval, t34.Initiator)
+	s.Equal("requirements_approved", t34.Gate)
+
+	t39, ok := c.Find("in_dev", "code_review")
+	s.True(ok)
+	s.Equal(statemachine.InitiatorExternalEvidence, t39.Initiator)
+	s.Equal("ci_green", t39.Gate)
+
+	t314, ok := c.Find("monitoring", "research")
+	s.True(ok)
+	s.Equal("3.14", t314.ID)
+	s.Equal(statemachine.InitiatorScheduled, t314.Initiator)
+
+	_, ok = c.Find("idea", "deploy")
+	s.False(ok)
+}
