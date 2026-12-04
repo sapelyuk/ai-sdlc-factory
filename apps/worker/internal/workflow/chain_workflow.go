@@ -47,6 +47,14 @@ type ChainInput struct {
 	RunID string `json:"run_id,omitempty"`
 	// TaskID is the task being executed (LLM attribution).
 	TaskID string `json:"task_id,omitempty"`
+	// TaskRunID is the caller-tracked task run ID (issue #136). When set it is
+	// used as the ID of the first TaskRun in the chain (chainStep == 0), so the
+	// gated path (SDLCWorkflow -> ChainWorkflow) keeps the end-to-end
+	// attribution of the run that started it (NFR-9, ADR-021, FR-OPS-1). It is
+	// optional: when empty the first step generates its own ID as before
+	// (backward-compatible). Subsequent chain steps always generate their own
+	// IDs — a chain is several task runs by design.
+	TaskRunID string `json:"task_run_id,omitempty"`
 	// ProjectID is the semantic-layer project scope (optional).
 	ProjectID string `json:"project_id,omitempty"`
 	// Team is the resolved team configuration: concrete agent IDs, roles,
@@ -711,8 +719,16 @@ func runChainTaskRun(
 	feedback []string,
 	chainStep int,
 ) (*TaskRunResult, error) {
+	// The caller-tracked TaskRunID is reused for the first step of the chain so
+	// the gated path keeps the attribution of the run that started it (issue
+	// #136). When it is absent (empty) or this is not the first step, the step
+	// generates its own ID as before. The branch is decided only from workflow
+	// input (input.TaskRunID, chainStep), so it stays deterministic; skipping
+	// the SideEffect here introduces no time.Now/rand on this path.
 	var taskRunID string
-	if err := workflow.SideEffect(ctx, func(workflow.Context) any {
+	if input.TaskRunID != "" && chainStep == 0 {
+		taskRunID = input.TaskRunID
+	} else if err := workflow.SideEffect(ctx, func(workflow.Context) any {
 		return uuid.NewString()
 	}).Get(&taskRunID); err != nil {
 		return nil, fmt.Errorf("workflow: side effect: %w", err)

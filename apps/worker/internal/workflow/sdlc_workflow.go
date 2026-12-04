@@ -56,9 +56,13 @@ func SDLCWorkflow(ctx workflow.Context, input SDLCInput) (*handoff.HandoffPackag
 			return nil, fmt.Errorf("workflow: SDLCInput.Team is required when Gate is set")
 		}
 		chainInput := ChainInput{
-			WorkspaceID:       input.WorkspaceID,
-			RunID:             input.RunID,
-			TaskID:            input.TaskID,
+			WorkspaceID: input.WorkspaceID,
+			RunID:       input.RunID,
+			TaskID:      input.TaskID,
+			// Carry the caller-tracked TaskRunID into the chain so the first
+			// TaskRun keeps it (issue #136): the gated path must not lose the
+			// run attribution (NFR-9, ADR-021, FR-OPS-1).
+			TaskRunID:         input.TaskRunID,
 			ProjectID:         input.ProjectID,
 			Team:              *input.Team,
 			InitialAgentID:    input.AgentID,
