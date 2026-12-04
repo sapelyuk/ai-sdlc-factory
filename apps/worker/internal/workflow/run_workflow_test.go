@@ -583,18 +583,24 @@ func (s *RunWorkflowSuite) TestAC3_FeedbackTimeout() {
 	s.NoError(err)
 	s.Require().NotNil(result)
 	s.Equal("monitoring", result.Status)
-	s.Equal(int64(0), result.Transitions)
+	// The deadline audit consumes one sequence number (ADR-027 §4: incremented
+	// before every record), so Transitions is 1 even though no transition was
+	// applied.
+	s.Equal(int64(1), result.Transitions)
 	s.Empty(s.updateCalls)
 
 	// m2 (reviewer finding on PR #176): the expired stage deadline must be
 	// audited with the stay_in_state semantics of the contract.
+	deadlineCount := 0
 	var deadline *audit.Event
 	for i := range s.auditEvents.events {
 		ev := s.auditEvents.events[i]
 		if reason, ok := ev.Details["reason"].(string); ok && reason == "stage deadline exceeded" {
+			deadlineCount++
 			deadline = &ev
 		}
 	}
+	s.Equal(1, deadlineCount, "exactly one deadline record must be written")
 	s.Require().NotNil(deadline, "expired evidence deadline must be audited")
 	s.Equal("stay_in_state", deadline.Details["status"])
 	s.Equal("monitoring", deadline.Details["from"])
@@ -691,6 +697,80 @@ func (s *RunWorkflowSuite) TestAC5_IllegalCommand() {
 		}
 	}
 	s.True(rejected, "illegal command must be audited")
+}
+
+// TestCmdRejectedDistinctKeysAndFields verifies two MJ-4 findings on PR #176:
+//  1. multiple illegal commands in the same wait produce distinct idempotency
+//     keys (the sequence is consumed on every audit record, not shared);
+//  2. the auditRejectedCommand record carries all 7 ADR-027 fields, and for a
+//     no-gate transition the gate field is an empty string (not omitted).
+func (s *RunWorkflowSuite) TestCmdRejectedDistinctKeysAndFields() {
+	// No-gate external_evidence transition: gate will be "" in the audit record.
+	s.contractJSON = []byte(`{
+		"version":"1.0",
+		"states":[{"id":"in_dev"},{"id":"code_review"}],
+		"transitions":[{"id":"3.9","from":"in_dev","to":"code_review","initiator":"external_evidence","gate":null,"condition":"ci done","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]
+	}`)
+	s.createRunOut.Status = "in_dev"
+
+	// Send three illegal commands, then a legal one.
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{To: "idea", Actor: "user-a"})
+	}, 1*time.Millisecond)
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{To: "deploy", Actor: "user-b"})
+	}, 2*time.Millisecond)
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{To: "qa", Actor: "user-c"})
+	}, 3*time.Millisecond)
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{
+			To: "code_review", Actor: "ci-bot", Facts: gates.Facts{"ci_done": true},
+		})
+	}, 4*time.Millisecond)
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:    uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey: "mj4-cmd-rej-1",
+		Name:           "MJ-4 distinct cmd_rejected keys and field set",
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal("code_review", result.Status)
+
+	// 1) Exactly three cmd_rejected audit records with DISTINCT idempotency keys.
+	var cmdRejections []audit.Event
+	for _, ev := range s.auditEvents.events {
+		if ev.Action == sdkaudit.ActionRunStatusChanged &&
+			ev.Details["status"] == "stay_in_state" &&
+			ev.Details["reason"] == "undocumented transition" {
+			cmdRejections = append(cmdRejections, ev)
+		}
+	}
+	s.Len(cmdRejections, 3, "three illegal commands → three cmd_rejected records")
+	keys := make(map[string]bool)
+	for _, ev := range cmdRejections {
+		s.False(keys[ev.IdempotencyKey],
+			"cmd_rejected keys must be distinct: %s", ev.IdempotencyKey)
+		keys[ev.IdempotencyKey] = true
+	}
+
+	// 2) Each record carries all 7 ADR-027 fields; for this no-gate transition
+	//    gate is "" (empty string is the legitimate value, not absent).
+	requiredFields := []string{"run_id", "stage_run_id", "from", "to", "actor", "gate", "reason"}
+	for _, ev := range cmdRejections {
+		for _, field := range requiredFields {
+			v, ok := ev.Details[field]
+			s.Truef(ok, "cmd_rejected must contain field %q", field)
+			// actor must be non-empty (set by the command sender).
+			if field == "actor" {
+				s.NotEmptyf(v, "cmd_rejected field %q must not be empty", field)
+			}
+		}
+		s.Equal("stay_in_state", ev.Details["status"])
+		s.Equal("in_dev", ev.Details["from"])
+		s.Equal("", ev.Details["gate"], "no-gate transition → gate field is empty string")
+	}
 }
 
 func (s *RunWorkflowSuite) TestConflictReRead() {

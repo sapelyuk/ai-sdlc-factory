@@ -169,16 +169,19 @@ retrying the same write. Re-reads are bounded to 3 (ADR-027 §2); an unresolved
 conflict fails the workflow and is escalated to a human (issue #40).
 
 - Every accepted transition appends an `audit_log` row with action
-  `run_status_changed` and details `{run_id, stage_run_id, from, to, status,
-  actor, gate, reason}`, and publishes `RUN_EVENT_TYPE_STAGE_TRANSITION` to the
+  `run_status_changed` and details `{run_id, stage_run_id, from, to, actor,
+  gate, reason}`, and publishes `RUN_EVENT_TYPE_STAGE_TRANSITION` to the
   `AI_SDLC_FACTORY_RUN_EVENTS` JetStream stream (subject
   `ai-sdlc-factory.runs.<run_id>.events`). The idempotency key of both writes is
   `<run_id>:<transition sequence>`. The sequence is a one-based ordinal,
   incremented before each record — including the `stay_in_state` records below —
   so two rejections of the same state never share a key.
 - A gate rejection or an expired StageRun deadline does not move the run; it
-  appends a `stay_in_state` record (`from == to`, `status = "stay_in_state"`)
-  with the same field set and a `:rejected` / `:deadline` key suffix.
+  appends a `stay_in_state` record where `from` is the current state and `to` is
+  the requested (rejected) target state (the two differ; the run status is
+  unchanged because the transition is not applied). Such a record adds a
+  `status = "stay_in_state"` field to the 7-field set above and uses a
+  `:rejected` / `:cmd_rejected` / `:deadline` key suffix.
 - `stage_runs` is 1:1 with the 15 states; `(run_id, status)` is not unique
   because the Monitoring → Research feedback loop may repeat a state.
 - `runs.specs_snapshot` pins the versions of section 9 at run start and is

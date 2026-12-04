@@ -79,9 +79,11 @@ type RunInput struct {
 
 // RunResult is the output of RunWorkflow.
 type RunResult struct {
-	RunID       string `json:"run_id"`
-	Status      string `json:"status"`
-	Transitions int64  `json:"transitions"`
+	RunID  string `json:"run_id"`
+	Status string `json:"status"`
+	// Transitions is the final value of the audit sequence counter: it counts
+	// all transition attempts (applied and rejected), one-based.
+	Transitions int64 `json:"transitions"`
 }
 
 // agentStates lists the SDLC states where a child TaskRunWorkflow runs agent
@@ -198,10 +200,10 @@ stateLoop:
 		switch t.Initiator {
 		case statemachine.InitiatorExternalEvidence:
 			facts = waitForEvidence(ctx, sigCh, contract, current, t,
-				input, runID, stageRunID, sequence)
+				input, runID, stageRunID, &sequence)
 		case statemachine.InitiatorScheduled:
 			ev, got := waitForEvidenceWithTimeout(ctx, sigCh, contract, current, t,
-				input, runID, stageRunID, sequence, feedbackTimeout)
+				input, runID, stageRunID, &sequence, feedbackTimeout)
 			if !got {
 				// No feedback trigger before the deadline: the run stays in
 				// the scheduled state and the loop ends (SDLC_STATE_MACHINE.md
@@ -367,13 +369,17 @@ func waitForEvidence(
 	input RunInput,
 	runID uuid.UUID,
 	stageRunID uuid.UUID,
-	sequence int64,
+	sequence *int64,
 ) gates.Facts {
 	for {
 		var cmd TransitionCommand
 		sigCh.Receive(ctx, &cmd)
 		if !validateCommand(contract, current, cmd.To) {
-			auditRejectedCommand(ctx, input, runID, stageRunID, current, cmd, t.Gate, sequence)
+			// Consume a sequence number before each audit record so two illegal
+			// commands in the same wait never share a cmd_rejected key
+			// (ADR-027 §4: the sequence is incremented before every record).
+			*sequence++
+			auditRejectedCommand(ctx, input, runID, stageRunID, current, cmd, t.Gate, *sequence)
 			continue
 		}
 		return cmd.Facts
@@ -391,7 +397,7 @@ func waitForEvidenceWithTimeout(
 	input RunInput,
 	runID uuid.UUID,
 	stageRunID uuid.UUID,
-	sequence int64,
+	sequence *int64,
 	timeout time.Duration,
 ) (gates.Facts, bool) {
 	deadline := workflow.NewTimer(ctx, timeout)
@@ -409,12 +415,17 @@ func waitForEvidenceWithTimeout(
 
 		if !received {
 			// Deadline exceeded: stay in the current state and audit the
-			// reason (stay_in_state semantics of the contract).
-			auditDeadlineExceeded(ctx, input, runID, stageRunID, current, t, sequence)
+			// reason (stay_in_state semantics of the contract). Consume a
+			// sequence number before the record (ADR-027 §4).
+			*sequence++
+			auditDeadlineExceeded(ctx, input, runID, stageRunID, current, t, *sequence)
 			return nil, false // timeout
 		}
 		if !validateCommand(contract, current, cmd.To) {
-			auditRejectedCommand(ctx, input, runID, stageRunID, current, cmd, t.Gate, sequence)
+			// Consume a sequence number before each audit record so two illegal
+			// commands in the same wait never share a cmd_rejected key.
+			*sequence++
+			auditRejectedCommand(ctx, input, runID, stageRunID, current, cmd, t.Gate, *sequence)
 			continue
 		}
 		return cmd.Facts, true
@@ -594,6 +605,10 @@ func auditRejectedCommand(
 // expired without a trigger. The run stays in the scheduled state (contract
 // stay_in_state semantics); this is not an escalation policy — escalation is
 // tracked in #40.
+//
+// Convention: the actor is "system:run_workflow" (the single writer of the
+// record) in both the envelope and details. The timer expiry is a control
+// flow event, not an actor action.
 func auditDeadlineExceeded(
 	ctx workflow.Context,
 	input RunInput,
@@ -616,7 +631,7 @@ func auditDeadlineExceeded(
 			"from":         current,
 			"to":           t.To,
 			"status":       "stay_in_state",
-			"actor":        sdkaudit.SystemActor("scheduled"),
+			"actor":        sdkaudit.SystemActor("run_workflow"),
 			"gate":         t.Gate,
 			"reason":       "stage deadline exceeded",
 		},

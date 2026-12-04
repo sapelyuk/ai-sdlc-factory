@@ -514,14 +514,17 @@ that does not match the executed transition.
    `StageTransitionPayload` of `run_events.proto`. There is no separate
    `run_transitions` table. The audit log is append-only, hash-chained and
    workspace-scoped, so it already provides tamper-evident history.
-   A gate rejection or a stage-deadline expiry does not change `runs.status`;
-   it is recorded as a `stay_in_state` record (`from == to`) carrying the same
-   field set with the rejection or deadline `reason`. The idempotency key of
-   every record is `<run_id>:<transition sequence>` (with a `:rejected` or
-   `:deadline` suffix for the non-transition records). The sequence is a
-   one-based ordinal incremented before each record — accepted transitions and
-   `stay_in_state` records alike — so two rejections of the same state never
-   collide on the key.
+    A gate rejection or a stage-deadline expiry does not change `runs.status`;
+    it is recorded as a `stay_in_state` record where `from` is the current
+    state and `to` is the requested (rejected) target state — the two differ,
+    but the run status does not change because the transition is not applied.
+    The record carries the same field set with the rejection or deadline
+    `reason`. The idempotency key of every record is
+    `<run_id>:<transition sequence>` (with a `:rejected`, `:cmd_rejected` or
+    `:deadline` suffix for the non-transition records). The sequence is a
+    one-based ordinal incremented before each record — accepted transitions and
+    `stay_in_state` records alike — so two rejections of the same state never
+    collide on the key.
 5. **Who starts a run.** The run-start endpoint lands in #163. `apps/api`
    obtains a Temporal client and starts `RunWorkflow`; it does not create the
    run row itself. The workflow owns the run lifecycle from the first status
@@ -531,10 +534,12 @@ that does not match the executed transition.
    `process_version`, `model_profiles[]`, `knowledge_snapshot_id`,
    `slp_version`, `slpr_version`, `am_version`, per `SDLC_STATE_MACHINE.md`
    §9). The snapshot is written once at run start and is immutable for the
-   life of the run: the idempotent `CreateRun` insert uses
-   `ON CONFLICT (idempotency_key) DO NOTHING`, so a replayed command that
-   carries a different snapshot returns the existing run without overwriting
-   the pinned value.
+    life of the run: the idempotent `CreateRun` insert uses
+    `ON CONFLICT (id) DO NOTHING` (`id` is the UUIDv5 derived from the workspace
+    and idempotency key; the table has no `idempotency_key` column), so a
+    replayed command that
+    carries a different snapshot returns the existing run without overwriting
+    the pinned value.
 7. **StageRun granularity.** `stage_runs` is 1:1 with the 15 SDLC statuses:
    one StageRun per state, not one per `Process.stages[]` entry. A
    `Process.stages` entry may map to one or several SDLC statuses; the mapping
