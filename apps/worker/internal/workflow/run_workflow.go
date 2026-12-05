@@ -21,6 +21,7 @@ import (
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/activity"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/audit"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/gates"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/runs"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/statemachine"
 	sdkaudit "github.com/sapelyuk/ai-sdlc-factory/packages/sdk-go/audit"
 )
@@ -49,7 +50,10 @@ type RunInput struct {
 	// WorkspaceID is the tenant that owns the run. Mandatory.
 	WorkspaceID uuid.UUID `json:"workspace_id"`
 	// RunID optionally pins the run UUID. When Nil the workflow derives it
-	// deterministically from IdempotencyKey via UUIDv5.
+	// with runs.RunID(WorkspaceID, IdempotencyKey) — the same function the
+	// store uses — so every guarded UPDATE targets the persisted row. A
+	// pinned value that disagrees with the store derivation fails the workflow
+	// (see RunWorkflow step 2).
 	RunID uuid.UUID `json:"run_id,omitempty"`
 	// IdempotencyKey is the external command identifier for CreateRun.
 	IdempotencyKey string `json:"idempotency_key"`
@@ -129,10 +133,13 @@ func RunWorkflow(ctx workflow.Context, input RunInput) (*RunResult, error) {
 	}
 
 	// ── 2. Derive the run UUID (deterministic) ─────────────────────
+	// The UUID must match the store's CreateRun derivation exactly, otherwise
+	// every guarded UPDATE below would target a non-existent row (issue #163
+	// R0). runs.RunID is the single source of truth for the formula; the
+	// workflow must not duplicate it.
 	runID := input.RunID
 	if runID == uuid.Nil {
-		runID = uuid.NewSHA1(uuid.NameSpaceURL,
-			[]byte("ai-sdlc-factory:run:"+input.IdempotencyKey))
+		runID = runs.RunID(input.WorkspaceID, input.IdempotencyKey)
 	}
 
 	// ── 3. Create or resume the run ────────────────────────────────
@@ -145,6 +152,22 @@ func RunWorkflow(ctx workflow.Context, input RunInput) (*RunResult, error) {
 			SpecsSnapshot:  input.SpecsSnapshot,
 		}).Get(ctx, &createOut); err != nil {
 		return nil, fmt.Errorf("run: create: %w", err)
+	}
+
+	// The persisted run ID is authoritative: CreateRun derives it from the
+	// workspace and idempotency key with runs.RunID. When the caller pinned a
+	// RunID that disagrees with that derivation (or the workflow derivation
+	// ever drifts from the store), every guarded UPDATE would target a row that
+	// does not exist. Fail fast with an explicit error instead of continuing
+	// with a phantom id (issue #163 R0).
+	persistedID, err := uuid.Parse(createOut.RunID)
+	if err != nil {
+		return nil, fmt.Errorf("run: create: invalid run_id %q: %w", createOut.RunID, err)
+	}
+	if persistedID != runID {
+		return nil, fmt.Errorf(
+			"run: create: run_id mismatch: workflow resolved %s, store persisted %s",
+			runID, persistedID)
 	}
 
 	// ── 4. Loop state ──────────────────────────────────────────────

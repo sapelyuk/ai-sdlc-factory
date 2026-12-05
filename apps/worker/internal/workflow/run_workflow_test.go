@@ -22,6 +22,7 @@ import (
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/audit"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/gates"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/handoff"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/runs"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/statemachine"
 	sdkaudit "github.com/sapelyuk/ai-sdlc-factory/packages/sdk-go/audit"
 )
@@ -107,8 +108,10 @@ func (s *RunWorkflowSuite) SetupTest() {
 	s.env = s.NewTestWorkflowEnvironment()
 	s.auditEvents = &mockAuditActivity{}
 	s.contractJSON = []byte(minimalContract)
+	// The CreateRun mock derives RunID with runs.RunID (the store formula) so
+	// it matches the workflow's fallback; a test that needs a specific id sets
+	// createRunOut.RunID explicitly.
 	s.createRunOut = workeract.CreateRunOutput{
-		RunID:  "a1b2c3d4-0000-4000-8000-000000000001",
 		Status: "idea",
 	}
 	s.getRunStatus = "design"
@@ -155,7 +158,7 @@ func (s *RunWorkflowSuite) registerActivities() {
 		s.createRunIn = in
 		out := s.createRunOut
 		if out.RunID == "" {
-			out.RunID = uuid.New().String()
+			out.RunID = runs.RunID(in.WorkspaceID, in.IdempotencyKey).String()
 		}
 		if out.Status == "" {
 			out.Status = "idea"
@@ -450,7 +453,7 @@ func (s *RunWorkflowSuite) TestRejectionAuditFullFields() {
 	s.Equal("stay_in_state", rejected.Details["status"])
 
 	// stage_run_id must be the StageRun created for requirements_review.
-	runID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("ai-sdlc-factory:run:m2-audit-1"))
+	runID := runs.RunID(uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"), "m2-audit-1")
 	key := fmt.Sprintf("%s:%s:%d", runID, "requirements_review", 1)
 	s.Equal(s.stageRunIDs[key], rejected.Details["stage_run_id"],
 		"stage_run_id must be the StageRun of the state the run stayed in")
@@ -495,9 +498,9 @@ func (s *RunWorkflowSuite) TestAC3_FeedbackLoop() {
 
 	// AC3 run identity (reviewer finding M4): the feedback cycle reuses the
 	// same run — never a new one. The workflow derives the run UUID from the
-	// idempotency key, so the expected identity is that UUIDv5.
-	wantRunID := uuid.NewSHA1(uuid.NameSpaceURL,
-		[]byte("ai-sdlc-factory:run:ac3-feedback-1")).String()
+	// workspace and idempotency key with runs.RunID, so the expected identity
+	// is that UUIDv5.
+	wantRunID := runs.RunID(uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"), "ac3-feedback-1").String()
 	s.Equal(wantRunID, result.RunID, "the run must keep its identity across the feedback cycle")
 	for _, c := range s.updateCalls {
 		s.Equal(wantRunID, c.RunID.String(),
@@ -546,8 +549,7 @@ func (s *RunWorkflowSuite) TestAC3_SecondCycleResearchStageRun() {
 	s.Equal("monitoring", result.Status)
 	s.Equal(int64(2), result.Transitions)
 
-	wantRunID := uuid.NewSHA1(uuid.NameSpaceURL,
-		[]byte("ai-sdlc-factory:run:ac3-stage-1"))
+	wantRunID := runs.RunID(uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"), "ac3-stage-1")
 
 	// The monitoring stage of the first cycle comes first, then a NEW
 	// Research stage run for the re-entered state.
@@ -605,7 +607,7 @@ func (s *RunWorkflowSuite) TestAC3_FeedbackTimeout() {
 	s.Equal("stay_in_state", deadline.Details["status"])
 	s.Equal("monitoring", deadline.Details["from"])
 	s.Equal("research", deadline.Details["to"])
-	runID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("ai-sdlc-factory:run:ac3-timeout-1"))
+	runID := runs.RunID(uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"), "ac3-timeout-1")
 	key := fmt.Sprintf("%s:%s:%d", runID, "monitoring", 2)
 	s.Equal(s.stageRunIDs[key], deadline.Details["stage_run_id"],
 		"the deadline audit must reference the StageRun of the waiting state")
@@ -879,4 +881,93 @@ func (s *RunWorkflowSuite) TestTableDrivenFromJSON() {
 
 	_, ok = c.Find("idea", "deploy")
 	s.False(ok)
+}
+
+// TestRunIDDerivationParity guards issue #163 R0: the workflow fallback (empty
+// RunInput.RunID) must resolve the exact same run UUID the store persists via
+// runs.RunID(workspace, idempotencyKey). Before the fix the workflow derived a
+// UUIDv5 over ("ai-sdlc-factory:run:"+key) in the URL namespace while the store
+// used runs.RunID in the OID namespace including the workspace — so every
+// guarded UPDATE targeted a row that did not exist.
+//
+// The CreateRun mock returns the store's derivation (runs.RunID), reproducing
+// production behaviour. The test asserts the workflow's reported run id and
+// every UpdateRunStatus/CreateStageRun call carry that same store-derived id.
+func (s *RunWorkflowSuite) TestRunIDDerivationParity_FallbackMatchesStore() {
+	workspace := uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001")
+	key := "parity-fallback-1"
+	wantRunID := runs.RunID(workspace, key)
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:    workspace,
+		IdempotencyKey: key,
+		Name:           "parity fallback",
+		// RunID intentionally left Nil to exercise the fallback.
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+
+	// The workflow's own reported id equals the store derivation (not the old
+	// URL-namespace formula).
+	s.Equal(wantRunID.String(), result.RunID,
+		"workflow fallback must equal runs.RunID(workspace, key)")
+
+	// Every guarded write targets the persisted row, not a phantom id.
+	s.NotEmpty(s.updateCalls, "the AC1 path must apply transitions")
+	for _, c := range s.updateCalls {
+		s.Equal(wantRunID, c.RunID,
+			"every transition must target the store-derived run_id")
+	}
+	for _, c := range s.stageRunCalls {
+		s.Equal(wantRunID, c.RunID,
+			"every stage run must belong to the store-derived run_id")
+	}
+}
+
+// TestRunIDFailFast_PinnedRunIDMismatch guards issue #163 R0 fail-fast: when
+// the caller pins a RunID that disagrees with the store's derivation, the
+// workflow must fail with an explicit error instead of silently continuing and
+// sending every transition to a non-existent row.
+func (s *RunWorkflowSuite) TestRunIDFailFast_PinnedRunIDMismatch() {
+	workspace := uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001")
+	key := "fail-fast-mismatch-1"
+	storeRunID := runs.RunID(workspace, key)
+
+	// The mock derives the store id (createRunOut.RunID is empty by default);
+	// the caller pins a different UUID, so the two disagree.
+	pinned := uuid.MustParse("11111111-2222-4333-8444-555555555555")
+	s.Require().NotEqual(storeRunID, pinned, "test precondition: the pinned id must differ")
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:    workspace,
+		RunID:          pinned,
+		IdempotencyKey: key,
+		Name:           "fail-fast mismatch",
+	})
+	s.Error(err, "a pinned RunID that disagrees with the store must fail the workflow")
+	s.Nil(result)
+	s.Contains(err.Error(), "run_id mismatch")
+	// Fail-fast happens before the state loop: no transition is attempted.
+	s.Empty(s.updateCalls, "no transition may be attempted when the run_id disagrees")
+	s.Empty(s.stageRunCalls, "no stage run may be created when the run_id disagrees")
+}
+
+// TestRunIDFailFast_AcceptsMatchingPinnedRunID is the positive companion: when
+// the caller pins a RunID that matches the store derivation, the workflow runs
+// normally (backward compatibility for callers that pass an explicit RunID).
+func (s *RunWorkflowSuite) TestRunIDFailFast_AcceptsMatchingPinnedRunID() {
+	workspace := uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001")
+	key := "fail-fast-match-1"
+	storeRunID := runs.RunID(workspace, key)
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:    workspace,
+		RunID:          storeRunID, // pinned to the exact store derivation
+		IdempotencyKey: key,
+		Name:           "fail-fast match",
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal(storeRunID.String(), result.RunID)
+	s.NotEmpty(s.updateCalls)
 }

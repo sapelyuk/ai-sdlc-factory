@@ -254,6 +254,12 @@ type TaskRun struct {
 // RunID derives the deterministic run UUID from the workspace and the external
 // idempotency key. The same key always produces the same run ID, so a retried
 // CreateRun cannot create a second row (the primary key enforces it).
+//
+// This is the single source of truth for the run UUID formula: RunWorkflow
+// (apps/worker/internal/workflow) calls it directly instead of duplicating the
+// derivation (issue #163 R0). apps/api cannot import this worker package, so
+// the run-start path in #163 (Phase 2) replicates the formula once and a CI
+// parity test pins it against golden vectors (see #163).
 func RunID(workspaceID uuid.UUID, idempotencyKey string) uuid.UUID {
 	return uuid.NewSHA1(uuid.NameSpaceOID,
 		[]byte("ai-sdlc-factory/run\x00"+workspaceID.String()+"\x00"+idempotencyKey))
