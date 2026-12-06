@@ -1025,15 +1025,16 @@ paths:
       operationId: getRun
       summary: Get a run by ID
       description: |
-        Returns a run by its identifier in the active workspace.
+        Returns a run by its identifier in the active workspace, including the
+        pinned `specs_snapshot` and any pending approval gate (`RunDetail`).
         Requires viewer role or higher.
       responses:
         "200":
-          description: Run.
+          description: Run detail.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Run"
+                $ref: "#/components/schemas/RunDetail"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -1068,7 +1069,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/TransitionResult"
+                $ref: "#/components/schemas/TransitionAccepted"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -1081,6 +1082,64 @@ paths:
           $ref: "#/components/responses/Conflict"
         "422":
           $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  # ── Runs (read surface: stages and tasks) ──────────────────────────
+  /api/v1/runs/{id}/stages:
+    parameters:
+      - $ref: "#/components/parameters/ID"
+    get:
+      operationId: listRunStages
+      summary: List stage runs of a run
+      description: |
+        Returns the `stage_runs` rows of a run, ordered by `stage_order` then
+        `created_at`. `stage_runs` is 1:1 with the 15 SDLC states and may
+        repeat a state across feedback cycles, so `(run_id, status)` is not
+        unique (ADR-027 point 7). Requires viewer role or higher.
+      responses:
+        "200":
+          description: Stage runs of the run.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/StageRun"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/stages/{id}/tasks:
+    parameters:
+      - $ref: "#/components/parameters/ID"
+    get:
+      operationId: listStageTasks
+      summary: List task runs of a stage
+      description: |
+        Returns the `task_runs` rows of a stage run, ordered by `created_at`.
+        Each TaskRun is one agent execution within the stage. Requires viewer
+        role or higher.
+      responses:
+        "200":
+          description: Task runs of the stage.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TaskRun"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -2226,12 +2285,19 @@ components:
         - release
         - deploy
         - monitoring
+    RunOutcome:
+      type: string
+      description: |
+        How the run ended (ADR-027 point 3). `running` while the workflow is
+        active; `succeeded`, `failed`, or `cancelled` once it terminates.
+      enum: [running, succeeded, failed, cancelled]
     Run:
       type: object
       description: |
         An SDLC run. The board renders one card per run.
         `status` is the current SDLC state (ADR-027 point 1: only
-        `RunWorkflow` writes it).
+        `RunWorkflow` writes it). The pinned `specs_snapshot` is exposed on
+        `RunDetail`, not in the list projection.
       required: [id, workspace_id, name, status, outcome, created_at, updated_at]
       properties:
         id:
@@ -2246,21 +2312,122 @@ components:
         status:
           $ref: "#/components/schemas/RunStatus"
         outcome:
-          type: string
-          enum: [running, succeeded, failed, cancelled]
-          description: |
-            How the run ended (ADR-027 point 3). `running` while the
-            workflow is active.
+          $ref: "#/components/schemas/RunOutcome"
         process_version:
           type: string
         team_version:
           type: string
-        specs_snapshot:
-          type: object
-          additionalProperties: true
-          description: |
-            Pinned versions at run start (ADR-027 point 6, SDLC_STATE_MACHINE.md §9).
-            Immutable after creation.
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    RunDetail:
+      description: |
+        A single run as returned by `GET /api/v1/runs/{id}`: the base `Run`
+        fields plus the pinned `specs_snapshot` (ADR-027 point 6,
+        SDLC_STATE_MACHINE.md §9) and the currently pending human-approval
+        gate, if any (the newest `approvals` row with status = 'pending').
+      allOf:
+        - $ref: "#/components/schemas/Run"
+        - type: object
+          properties:
+            specs_snapshot:
+              type: object
+              additionalProperties: true
+              nullable: true
+              description: |
+                Pinned versions at run start (ADR-027 point 6). Immutable
+                after creation; null until the workflow writes it.
+            pending_gate:
+              nullable: true
+              allOf:
+                - $ref: "#/components/schemas/ApprovalRequest"
+              description: |
+                The pending human-approval gate for this run, or null when no
+                gate is waiting (approvals status = 'pending').
+    StageRun:
+      type: object
+      description: |
+        One row of `stage_runs`. 1:1 with the 15 SDLC states, not with
+        `Process.stages[]` (ADR-027 point 7); a feedback cycle may repeat a
+        state, so `(run_id, status)` is not unique.
+      required: [id, run_id, workspace_id, name, stage_order, status, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        run_id:
+          type: string
+          format: uuid
+        workspace_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          maxLength: 128
+        stage_order:
+          type: integer
+          minimum: 0
+        status:
+          type: string
+          enum: [pending, running, approved, rejected, skipped]
+        started_at:
+          type: string
+          format: date-time
+          nullable: true
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    TaskRun:
+      type: object
+      description: One row of `task_runs` — one agent execution within a stage run.
+      required: [id, stage_run_id, workspace_id, name, agent_id, status, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        stage_run_id:
+          type: string
+          format: uuid
+        workspace_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          maxLength: 256
+        agent_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [pending, running, completed, failed, cancelled]
+        branch_name:
+          type: string
+        pr_url:
+          type: string
+        step_count:
+          type: integer
+          minimum: 0
+        cost_usd:
+          type: number
+          minimum: 0
+        started_at:
+          type: string
+          format: date-time
+          nullable: true
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
         created_at:
           type: string
           format: date-time
@@ -2273,7 +2440,7 @@ components:
         Request body for creating a run. The API resolves team and process
         from the registry and builds the specs_snapshot server-side.
       additionalProperties: false
-      required: [name, team_name, process_name]
+      required: [name, team_name, process_name, idempotency_key]
       properties:
         name:
           type: string
@@ -2296,10 +2463,14 @@ components:
           description: Name of the process in the registry.
         idempotency_key:
           type: string
+          minLength: 1
           maxLength: 256
           description: |
-            External command identifier for idempotent creation.
-            When omitted the server generates a UUIDv7.
+            External command identifier for idempotent creation. Required:
+            the run UUID is derived from it via
+            `runs.RunID(workspace, idempotency_key)`, so a missing key cannot
+            be replaced by a server-generated UUID without breaking the
+            derivation. A missing key is rejected with `422 ValidationError`.
     TransitionRequest:
       type: object
       description: Request body for recording a state transition.
@@ -2312,19 +2483,24 @@ components:
           type: string
           maxLength: 4096
           description: Optional reason for the transition (stored in audit log).
-    TransitionResult:
+        actor:
+          type: string
+          description: |
+            Audit identity performing the transition, formatted as
+            `human:<uuid>` or `agent:<id>`. Optional; defaults to the
+            authenticated principal. Recorded in the `run_status_changed`
+            audit event.
+    TransitionAccepted:
       type: object
       description: Response body after a transition signal is accepted.
-      required: [status, run_id, from, to]
+      required: [status, run_id, to]
       properties:
         status:
           type: string
-          enum: [accepted, rejected]
-          description: Whether the transition was accepted by the workflow.
+          enum: [accepted]
+          description: The transition was accepted by the workflow.
         run_id:
           type: string
           format: uuid
-        from:
-          $ref: "#/components/schemas/RunStatus"
         to:
           $ref: "#/components/schemas/RunStatus"
