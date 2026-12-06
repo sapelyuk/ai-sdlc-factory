@@ -13,6 +13,8 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("JWT_DURATION", "")
 	t.Setenv("DEPLOYMENT_PROFILE", "")
 	t.Setenv("ALLOW_LEGACY_AUTH", "")
+	t.Setenv("TEMPORAL_HOST", "")
+	t.Setenv("AI_TEMPORAL_TASK_QUEUE", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -36,8 +38,31 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.AllowLegacyAuth {
 		t.Error("AllowLegacyAuth = true, want false by default")
 	}
+	if cfg.TemporalHost != "temporal:7233" {
+		t.Errorf("TemporalHost = %q, want %q", cfg.TemporalHost, "temporal:7233")
+	}
+	if cfg.TemporalTaskQueue != "ai-sdlc-factory" {
+		t.Errorf("TemporalTaskQueue = %q, want %q", cfg.TemporalTaskQueue, "ai-sdlc-factory")
+	}
 	if err := cfg.ValidateAPIAuth(); err != nil {
 		t.Errorf("ValidateAPIAuth() error = %v, want nil", err)
+	}
+}
+
+func TestLoadTemporalOverrides(t *testing.T) {
+	t.Setenv("JWT_SECRET", "test-secret")
+	t.Setenv("TEMPORAL_HOST", "temporal.internal:7233")
+	t.Setenv("AI_TEMPORAL_TASK_QUEUE", "custom-queue")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.TemporalHost != "temporal.internal:7233" {
+		t.Errorf("TemporalHost = %q, want %q", cfg.TemporalHost, "temporal.internal:7233")
+	}
+	if cfg.TemporalTaskQueue != "custom-queue" {
+		t.Errorf("TemporalTaskQueue = %q, want %q", cfg.TemporalTaskQueue, "custom-queue")
 	}
 }
 

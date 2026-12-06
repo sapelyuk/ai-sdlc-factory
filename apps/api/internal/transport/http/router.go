@@ -17,6 +17,7 @@ import (
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/config"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/iam"
 	registryhandler "github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/registry/handler"
+	runapi "github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs/handler"
 )
 
 // Router wraps chi.Mux with common middleware.
@@ -25,11 +26,12 @@ type Router struct {
 }
 
 // NewRouter creates a new router with JWT auth, RBAC, and all routes.
-// approvalsHandler may be nil: then the approval queue routes are not mounted
-// (used by tests that only exercise the registry).
+// approvalsHandler and runsHandler may be nil: then their routes are not
+// mounted (used by tests that only exercise the registry).
 func NewRouter(
 	h *registryhandler.RegistryHandler,
 	approvalsHandler *approvalshandler.ApprovalHandler,
+	runsHandler *runapi.RunHandler,
 	readinessCheck func(context.Context) error,
 	cfg *config.Config,
 	jwtService *iam.JWTService,
@@ -122,6 +124,20 @@ func NewRouter(
 				r.Get("/{id}", wrapRBAC("viewer", approvalsHandler.Get))
 				r.Post("/{id}/approve", wrapRBAC("admin", approvalsHandler.Approve))
 				r.Post("/{id}/reject", wrapRBAC("admin", approvalsHandler.Reject))
+			})
+		}
+
+		// ── Runs and transitions (ADR-028) ───────────────────────────
+		if runsHandler != nil {
+			r.Route("/api/v1/runs", func(r chi.Router) {
+				r.Get("/", wrapRBAC("viewer", runsHandler.List))
+				r.Post("/", wrapRBAC("operator", runsHandler.Create))
+				r.Get("/{id}", wrapRBAC("viewer", runsHandler.Get))
+				r.Post("/{id}/transitions", wrapRBAC("operator", runsHandler.CreateTransition))
+				r.Get("/{id}/stages", wrapRBAC("viewer", runsHandler.ListStages))
+			})
+			r.Route("/api/v1/stages/{id}/tasks", func(r chi.Router) {
+				r.Get("/", wrapRBAC("viewer", runsHandler.ListTasks))
 			})
 		}
 	})

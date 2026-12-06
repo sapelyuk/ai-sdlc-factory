@@ -10,6 +10,7 @@ RUN go mod download
 # Copy source code
 COPY apps/api/ .
 COPY packages/contracts/schemas /app/packages/contracts/schemas
+COPY packages/contracts/state-machine /app/packages/contracts/state-machine
 
 # Build
 RUN CGO_ENABLED=0 GOOS=linux go build -o /api-server ./cmd/api-server/
@@ -25,6 +26,7 @@ WORKDIR /app
 COPY --from=builder /api-server /app/api-server
 COPY --from=builder /seed /app/seed
 COPY packages/contracts/schemas /app/packages/contracts/schemas
+COPY packages/contracts/state-machine /app/packages/contracts/state-machine
 COPY packages/ontology/slp /app/packages/ontology/slp
 COPY catalog/roles /app/catalog/roles
 

@@ -19,6 +19,10 @@ import (
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/iam"
 	registryhandler "github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/registry/handler"
 	registryrepo "github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/registry/repository"
+	runsHandler "github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs/handler"
+	runsrepo "github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs/repository"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs/statemachine"
+	runsTemporal "github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs/temporal"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/telemetry"
 	httptransport "github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/transport/http"
 	sdkaudit "github.com/sapelyuk/ai-sdlc-factory/packages/sdk-go/audit"
@@ -98,12 +102,40 @@ func main() {
 	)
 	approvalHandler := approvalshandler.NewApprovalHandler(approvalRepo)
 
+	// Runs and transitions (ADR-028, issue #163). The Temporal client is dialed
+	// lazily on first use: the API starts without a reachable server (liveness),
+	// but readiness fails until Temporal answers a health check.
+	temporalProvider := runsTemporal.NewClientProvider(cfg.TemporalHost)
+	defer temporalProvider.Close()
+
+	contractPath, err := statemachine.LocateContract()
+	if err != nil {
+		slog.Error("failed to locate the SDLC transition table", "error", err)
+		os.Exit(1)
+	}
+	contract, err := statemachine.LoadFile(contractPath)
+	if err != nil {
+		slog.Error("failed to load the SDLC transition table", "error", err, "path", contractPath)
+		os.Exit(1)
+	}
+	runRepo := runsrepo.NewPostgresRunRepository(conn)
+	runResolver := runsHandler.NewRegistryResolver(teamRepo, processRepo)
+	runAPI := runsHandler.NewRunHandler(
+		runRepo, temporalProvider, runResolver, contract, cfg.TemporalTaskQueue,
+	)
+
 	// IAM setup.
 	userRepo := iam.NewPostgresUserRepository(conn)
 	jwtService := iam.NewJWTService(cfg.JWTSecret, cfg.JWTDuration)
 	loginHandler := httptransport.NewLoginHandler(userRepo, jwtService)
 
-	r := httptransport.NewRouter(registryHandler, approvalHandler, conn.Ping, cfg, jwtService, loginHandler)
+	readiness := func(ctx context.Context) error {
+		if err := conn.Ping(ctx); err != nil {
+			return err
+		}
+		return temporalProvider.Ready(ctx)
+	}
+	r := httptransport.NewRouter(registryHandler, approvalHandler, runAPI, readiness, cfg, jwtService, loginHandler)
 
 	srv := &http.Server{
 		Addr:         ":" + strconv.Itoa(cfg.Port),
