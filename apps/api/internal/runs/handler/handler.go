@@ -11,6 +11,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	temporalclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 
@@ -228,6 +230,11 @@ func (h *RunHandler) Create(w http.ResponseWriter, r *http.Request) {
 	_, err = client.ExecuteWorkflow(r.Context(), temporalclient.StartWorkflowOptions{
 		ID:        "run-" + runID.String(),
 		TaskQueue: h.taskQueue,
+		// A retried create with the same idempotency key may legitimately start
+		// the workflow again only when the previous execution failed. A running
+		// or completed execution keeps its ID, so ExecuteWorkflow returns
+		// AlreadyStarted, which the handler maps to 409 (ADR-028 point 2).
+		WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY,
 	}, WorkflowName, input)
 	if err != nil {
 		if temporal.IsWorkflowExecutionAlreadyStartedError(err) {
@@ -305,6 +312,14 @@ func (h *RunHandler) CreateTransition(w http.ResponseWriter, r *http.Request) {
 	}
 	signal := transitionSignal{To: req.To, Actor: actor, Reason: req.Reason}
 	if err := client.SignalWorkflow(r.Context(), "run-"+id.String(), "", TransitionSignalName, signal); err != nil {
+		// The run row exists and the pair is legal, but the workflow execution is
+		// gone (completed/closed) or was never started: the transition cannot be
+		// applied. This is a client-side conflict, not a Temporal outage, so it is
+		// 409 rather than 503 (owner decision on ADR-028).
+		if isTemporalNotFound(err) {
+			writeError(w, http.StatusConflict, "run already completed, cannot transition")
+			return
+		}
 		writeError(w, http.StatusServiceUnavailable, "failed to signal the run workflow")
 		return
 	}
@@ -414,4 +429,13 @@ func parseID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 		return uuid.Nil, false
 	}
 	return id, true
+}
+
+// isTemporalNotFound reports whether the Temporal call failed because the
+// workflow execution does not exist (completed, closed or never started).
+// go.temporal.io/api v1.40 has no serviceerror.IsNotFound helper, so the
+// detection is done with errors.As on the concrete serviceerror type.
+func isTemporalNotFound(err error) bool {
+	var notFound *serviceerror.NotFound
+	return errors.As(err, &notFound)
 }
