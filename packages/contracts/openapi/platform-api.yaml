@@ -952,6 +952,138 @@ paths:
         "500":
           $ref: "#/components/responses/InternalServerError"
 
+  # ── Runs (board data, create, transitions) ─────────────────────────
+  /api/v1/runs:
+    get:
+      operationId: listRuns
+      summary: List runs (board data)
+      description: |
+        Returns runs in the active workspace, ordered by `updated_at` desc.
+        The board renders one card per run. Requires viewer role or higher.
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: Filter by SDLC state.
+          schema:
+            $ref: "#/components/schemas/RunStatus"
+      responses:
+        "200":
+          description: Runs in the active workspace.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Run"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+    post:
+      operationId: createRun
+      summary: Create and start a run (operator+)
+      description: |
+        Creates a new run and starts the Temporal `RunWorkflow`. The API
+        resolves the team and process from the registry, builds the
+        `specs_snapshot` (ADR-027 point 6), derives the run UUID via
+        `runs.RunID(workspace, idempotency_key)`, and passes it as
+        `RunInput.RunID` to the workflow (defense-in-depth guard, PR #181).
+        Requires operator role or higher.
+        Idempotent: replaying the same idempotency key returns the existing run
+        without overwriting the pinned snapshot.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRunRequest"
+      responses:
+        "201":
+          description: Run created and workflow started.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/runs/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ID"
+    get:
+      operationId: getRun
+      summary: Get a run by ID
+      description: |
+        Returns a run by its identifier in the active workspace.
+        Requires viewer role or higher.
+      responses:
+        "200":
+          description: Run.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/runs/{id}/transitions:
+    parameters:
+      - $ref: "#/components/parameters/ID"
+    post:
+      operationId: createTransition
+      summary: Record a state transition (operator+)
+      description: |
+        Signals the Temporal `RunWorkflow` to transition a run to a new SDLC
+        state. The API validates the transition against the machine-readable
+        table `packages/contracts/state-machine/sdlc_transitions.json`
+        (ADR-027 point 2). An illegal transition returns 409 Conflict.
+        The workflow is the single writer of `runs.status` (ADR-027 point 1).
+        Requires operator role or higher.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransitionRequest"
+      responses:
+        "202":
+          description: Transition accepted. The workflow will apply the state change asynchronously.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransitionResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
   # ── LLM Gateway ───────────────────────────────────────────────────
   /v1/llm/chat:
     post:
@@ -2073,3 +2205,126 @@ components:
         status:
           type: string
           enum: [created, deleted]
+    RunStatus:
+      type: string
+      description: |
+        SDLC state (runs.status). The 15 values match the CHECK constraint
+        in migration 0002 and `packages/contracts/state-machine/sdlc_transitions.json`.
+      enum:
+        - idea
+        - research
+        - requirements
+        - requirements_review
+        - design
+        - architecture
+        - architecture_review
+        - planning
+        - in_dev
+        - code_review
+        - qa
+        - build
+        - release
+        - deploy
+        - monitoring
+    Run:
+      type: object
+      description: |
+        An SDLC run. The board renders one card per run.
+        `status` is the current SDLC state (ADR-027 point 1: only
+        `RunWorkflow` writes it).
+      required: [id, workspace_id, name, status, outcome, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        workspace_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          maxLength: 256
+        status:
+          $ref: "#/components/schemas/RunStatus"
+        outcome:
+          type: string
+          enum: [running, succeeded, failed, cancelled]
+          description: |
+            How the run ended (ADR-027 point 3). `running` while the
+            workflow is active.
+        process_version:
+          type: string
+        team_version:
+          type: string
+        specs_snapshot:
+          type: object
+          additionalProperties: true
+          description: |
+            Pinned versions at run start (ADR-027 point 6, SDLC_STATE_MACHINE.md §9).
+            Immutable after creation.
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    CreateRunRequest:
+      type: object
+      description: |
+        Request body for creating a run. The API resolves team and process
+        from the registry and builds the specs_snapshot server-side.
+      additionalProperties: false
+      required: [name, team_name, process_name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Human-readable label for the run.
+        goal:
+          type: string
+          maxLength: 4096
+          description: Task description passed to agent child workflows.
+        team_name:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Name of the team in the registry.
+        process_name:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Name of the process in the registry.
+        idempotency_key:
+          type: string
+          maxLength: 256
+          description: |
+            External command identifier for idempotent creation.
+            When omitted the server generates a UUIDv7.
+    TransitionRequest:
+      type: object
+      description: Request body for recording a state transition.
+      additionalProperties: false
+      required: [to]
+      properties:
+        to:
+          $ref: "#/components/schemas/RunStatus"
+        reason:
+          type: string
+          maxLength: 4096
+          description: Optional reason for the transition (stored in audit log).
+    TransitionResult:
+      type: object
+      description: Response body after a transition signal is accepted.
+      required: [status, run_id, from, to]
+      properties:
+        status:
+          type: string
+          enum: [accepted, rejected]
+          description: Whether the transition was accepted by the workflow.
+        run_id:
+          type: string
+          format: uuid
+        from:
+          $ref: "#/components/schemas/RunStatus"
+        to:
+          $ref: "#/components/schemas/RunStatus"

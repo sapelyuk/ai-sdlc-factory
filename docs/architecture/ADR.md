@@ -1,6 +1,6 @@
 # Architecture Decision Records (ADR) — ai-sdlc-factory
 
-**Version 1.10 · 26.11.2026**
+**Version 1.12 · 06.12.2026**
 
 Format: MADR. Statuses: `proposed` | `accepted` | `superseded` | `deprecated` | `requires_review`.
 
@@ -573,10 +573,39 @@ issues #169, #163, #164, #40.
 
 ---
 
+## ADR-028. Runs/Transitions REST API
+
+**Status:** accepted.
+
+**Context.**
+
+The platform has no REST endpoint for listing runs or recording state transitions. The SDLC kanban board (`apps/web`, issue #24) currently renders from an in-memory fixture (`apps/web/src/lib/tasks.ts`), and the API has no run read/transition endpoints. The `runs.status` column is written only by the Temporal workflow (`RunWorkflow`, ADR-027 point 1), so the board cannot display real data until #40 is resolved. The kill switch (`POST /api/v1/runs/{id}/kill`) is declared in OpenAPI but not wired (tracked in #137).
+
+**Decision.**
+
+1. **Option A — Temporal client in `apps/api`.** The Platform API obtains a Temporal client and starts `RunWorkflow` directly. No separate orchestrator service is introduced for v1. This keeps the run lifecycle (create, transition, kill) within the same process that serves the board.
+2. **RBAC split.** Read endpoints (`GET /api/v1/runs`, `GET /api/v1/runs/{id}`) require `viewer` or higher. Write endpoints (`POST /api/v1/runs`, `POST /api/v1/runs/{id}/transitions`) require `operator` or higher. The kill switch (`POST /api/v1/runs/{id}/kill`) requires `owner` or `admin` (R3, ADR-013) and is already declared in OpenAPI as contract-only.
+3. **Create-run body.** `POST /api/v1/runs` accepts `name`, `goal`, `team_name`, `process_name`, and optional `idempotency_key`. The API resolves the team and process from the registry, builds the `specs_snapshot` (ADR-027 point 6), derives the run UUID via `runs.RunID(workspace, idempotency_key)`, and passes it as `RunInput.RunID` to `RunWorkflow`. This is the **defense-in-depth** guard: the workflow validates that the pinned `RunID` matches the store derivation (R0-fix, PR #181).
+4. **Transition endpoint.** `POST /api/v1/runs/{id}/transitions` accepts `to` (target SDLC state) and optional `reason`. The API validates the transition against `sdlc_transitions.json` (same contract the workflow uses, ADR-027 point 2) and, if legal, signals the Temporal workflow. If illegal, returns 409 Conflict.
+5. **Kill switch — out of scope.** The kill switch is already declared in `platform-api.yaml` (contract-only). Wiring it requires the Temporal client in `apps/api` (issue #137, separate PR).
+6. **Who starts a run.** Point 5 of ADR-027 already states: `apps/api` starts `RunWorkflow`; it does not create the run row itself. The workflow owns the run lifecycle from the first status write.
+
+**Consequences.**
+
+- The board can render real data once #40 is resolved; the fixture seam (`apps/web/src/lib/tasks.ts`) is swapped to the HTTP client without UI changes.
+- The API is stateless with respect to run status: it delegates to the workflow. A failed API call does not leave a half-written run.
+- The `RunInput.RunID` defense-in-depth guard prevents phantom writes from UUID derivation mismatches (PR #181).
+- RBAC follows the existing hierarchical model: `viewer` (1) → `operator` (2) → `admin` (3) → `owner` (4).
+
+**References:** ADR-002 (Temporal), ADR-027 (run state authority), ADR-013 (R0-R3), ADR-026 (idempotency), SDLC_STATE_MACHINE.md §2, §3, `SYSTEM_DESIGN.md` §7.1, §8.1; issues #24, #40, #137, #163; PR #181 (R0-fix).
+
+---
+
 ## Document changes
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.12 | 06.12.2026 | Added ADR-028 (runs/transitions REST API). |
 | 1.11 | 03.12.2026 | Bounded conflict retries (§2), stay_in_state semantics for rejection/deadline (§4), replay immutability for specs_snapshot (§6). |
 | 1.10 | 26.11.2026 | Added ADR-027 (run state authority and persistence). |
 | 1.9 | 16.11.2026 | Added ADR-026 (Redis for idempotency caches). |
