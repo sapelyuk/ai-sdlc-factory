@@ -1,0 +1,421 @@
+// Package handler exposes the runs and transitions REST API (ADR-028).
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	temporalclient "go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
+
+	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/identity"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs/domain"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs/repository"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs/statemachine"
+	sdkaudit "github.com/sapelyuk/ai-sdlc-factory/packages/sdk-go/audit"
+)
+
+// WorkflowName is the Temporal workflow type the worker registers for a run.
+// The API starts it by name because it cannot import the worker module.
+const WorkflowName = "RunWorkflow"
+
+// TransitionSignalName is the signal the worker's RunWorkflow waits on for an
+// external evidence or scheduled transition (issue #169).
+const TransitionSignalName = "transition_request"
+
+// WorkflowClient is the subset of the Temporal client the handler uses. The
+// real client.Client satisfies it; tests provide a fake.
+type WorkflowClient interface {
+	ExecuteWorkflow(ctx context.Context, options temporalclient.StartWorkflowOptions, workflow interface{}, args ...interface{}) (temporalclient.WorkflowRun, error)
+	SignalWorkflow(ctx context.Context, workflowID string, runID string, signalName string, arg interface{}) error
+}
+
+// ClientProvider returns the (lazily dialed) Temporal client.
+type ClientProvider interface {
+	Get() (WorkflowClient, error)
+}
+
+// RegistryResolver resolves the pinned team/process versions a run executes
+// against (ADR-028 point 3).
+type RegistryResolver interface {
+	Resolve(ctx context.Context, teamName, processName string) (ResolvedVersions, error)
+}
+
+// RoleVersion is one pinned role version of the specs_snapshot.
+type RoleVersion struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+// ResolvedVersions is the registry resolution result.
+type ResolvedVersions struct {
+	TeamVersion    string
+	ProcessVersion string
+	RoleVersions   []RoleVersion
+}
+
+// RunHandler serves /api/v1/runs, /api/v1/runs/{id} and the stage/task reads.
+type RunHandler struct {
+	repo      repository.RunRepository
+	workflows ClientProvider
+	resolver  RegistryResolver
+	contract  *statemachine.Contract
+	taskQueue string
+}
+
+// NewRunHandler creates the handler.
+func NewRunHandler(
+	repo repository.RunRepository,
+	workflows ClientProvider,
+	resolver RegistryResolver,
+	contract *statemachine.Contract,
+	taskQueue string,
+) *RunHandler {
+	return &RunHandler{
+		repo:      repo,
+		workflows: workflows,
+		resolver:  resolver,
+		contract:  contract,
+		taskQueue: taskQueue,
+	}
+}
+
+// List returns the runs of the active workspace, newest first.
+// GET /api/v1/runs?status=&outcome=
+func (h *RunHandler) List(w http.ResponseWriter, r *http.Request) {
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	outcome := strings.TrimSpace(r.URL.Query().Get("outcome"))
+	if status != "" && (h.contract == nil || !h.contract.HasState(status)) {
+		writeError(w, http.StatusBadRequest, "status is not a valid SDLC state")
+		return
+	}
+	if outcome != "" && !domain.RunOutcome(outcome).Valid() {
+		writeError(w, http.StatusBadRequest, "outcome must be one of running, succeeded, failed, cancelled")
+		return
+	}
+	runsList, err := h.repo.List(r.Context(), status, outcome)
+	if err != nil {
+		writeRepositoryError(w, err)
+		return
+	}
+	if runsList == nil {
+		runsList = []*domain.Run{}
+	}
+	writeJSON(w, http.StatusOK, runsList)
+}
+
+// Get returns one run with its pending gate.
+// GET /api/v1/runs/{id}
+func (h *RunHandler) Get(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	detail, err := h.repo.Get(r.Context(), id)
+	if err != nil {
+		writeRepositoryError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+// ListStages returns the stage runs of a run.
+// GET /api/v1/runs/{id}/stages
+func (h *RunHandler) ListStages(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	stages, err := h.repo.ListStages(r.Context(), id)
+	if err != nil {
+		writeRepositoryError(w, err)
+		return
+	}
+	if stages == nil {
+		stages = []*domain.StageRun{}
+	}
+	writeJSON(w, http.StatusOK, stages)
+}
+
+// ListTasks returns the task runs of a stage.
+// GET /api/v1/stages/{id}/tasks
+func (h *RunHandler) ListTasks(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	tasks, err := h.repo.ListTasks(r.Context(), id)
+	if err != nil {
+		writeRepositoryError(w, err)
+		return
+	}
+	if tasks == nil {
+		tasks = []*domain.TaskRun{}
+	}
+	writeJSON(w, http.StatusOK, tasks)
+}
+
+// Create starts RunWorkflow for a new run (operator+).
+// POST /api/v1/runs
+func (h *RunHandler) Create(w http.ResponseWriter, r *http.Request) {
+	var req domain.CreateRunRequest
+	if err := decodeBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+	if details := validateCreate(&req); len(details) > 0 {
+		writeValidationError(w, "validation failed", details)
+		return
+	}
+	workspaceID, err := identity.WorkspaceID(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	authorID, err := identity.AuthorID(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	runID := runs.RunID(workspaceID, req.IdempotencyKey)
+
+	// Idempotency: a run row already exists for this (workspace, key) pair.
+	if existing, err := h.repo.Get(r.Context(), runID); err == nil {
+		writeError(w, http.StatusConflict, "run already exists: "+existing.ID.String())
+		return
+	} else if !errors.Is(err, domain.ErrNotFound) {
+		writeRepositoryError(w, err)
+		return
+	}
+
+	resolved, err := h.resolver.Resolve(r.Context(), req.TeamName, req.ProcessName)
+	if err != nil {
+		if errors.Is(err, ErrUnknownTeam) || errors.Is(err, ErrUnknownProcess) {
+			writeError(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to resolve the run registry entries")
+		return
+	}
+	snapshot, err := buildSnapshot(resolved)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to build the specs snapshot")
+		return
+	}
+
+	client, err := h.workflows.Get()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "temporal is unavailable")
+		return
+	}
+	input := runInput{
+		WorkspaceID:    workspaceID,
+		RunID:          runID,
+		IdempotencyKey: req.IdempotencyKey,
+		Name:           req.Name,
+		Goal:           req.Goal,
+		RequestedBy:    authorID,
+		SpecsSnapshot:  snapshot,
+	}
+	_, err = client.ExecuteWorkflow(r.Context(), temporalclient.StartWorkflowOptions{
+		ID:        "run-" + runID.String(),
+		TaskQueue: h.taskQueue,
+	}, WorkflowName, input)
+	if err != nil {
+		if temporal.IsWorkflowExecutionAlreadyStartedError(err) {
+			writeError(w, http.StatusConflict, "run already exists: "+runID.String())
+			return
+		}
+		writeError(w, http.StatusServiceUnavailable, "failed to start the run workflow")
+		return
+	}
+
+	now := time.Now().UTC()
+	run := domain.Run{
+		ID:             runID,
+		WorkspaceID:    workspaceID,
+		Name:           req.Name,
+		Status:         "idea",
+		Outcome:        string(domain.OutcomeRunning),
+		ProcessVersion: resolved.ProcessVersion,
+		TeamVersion:    resolved.TeamVersion,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	w.Header().Set("Location", "/api/v1/runs/"+runID.String())
+	writeJSON(w, http.StatusCreated, run)
+}
+
+// CreateTransition signals RunWorkflow to advance a run (operator+).
+// POST /api/v1/runs/{id}/transitions
+func (h *RunHandler) CreateTransition(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	var req domain.TransitionRequest
+	if err := decodeBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+	if h.contract == nil {
+		writeError(w, http.StatusInternalServerError, "SDLC transition table is not loaded")
+		return
+	}
+	if details := h.validateTransition(&req); len(details) > 0 {
+		writeValidationError(w, "validation failed", details)
+		return
+	}
+	actor, err := h.resolveActor(r.Context(), req.Actor)
+	if err != nil {
+		if errors.Is(err, identity.ErrMissingTenantContext) {
+			writeError(w, http.StatusBadRequest, "caller identity is required to record a transition")
+			return
+		}
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+
+	detail, err := h.repo.Get(r.Context(), id)
+	if err != nil {
+		writeRepositoryError(w, err)
+		return
+	}
+	// The transition is validated against the machine-readable table before any
+	// signal is sent: an illegal pair returns 409 and the workflow never sees it
+	// (ADR-027 point 2, ADR-028 point 4).
+	if _, legal := h.contract.Find(detail.Status, req.To); !legal {
+		writeError(w, http.StatusConflict,
+			"illegal transition from "+detail.Status+" to "+req.To)
+		return
+	}
+
+	client, err := h.workflows.Get()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "temporal is unavailable")
+		return
+	}
+	signal := transitionSignal{To: req.To, Actor: actor, Reason: req.Reason}
+	if err := client.SignalWorkflow(r.Context(), "run-"+id.String(), "", TransitionSignalName, signal); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "failed to signal the run workflow")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, domain.TransitionAccepted{
+		Status: "accepted",
+		RunID:  id,
+		To:     req.To,
+	})
+}
+
+// validateTransition validates the body fields of a transition request.
+func (h *RunHandler) validateTransition(req *domain.TransitionRequest) map[string]string {
+	details := map[string]string{}
+	if strings.TrimSpace(req.To) == "" {
+		details["to"] = "to is required"
+	} else if !h.contract.HasState(req.To) {
+		details["to"] = "to is not a valid SDLC state"
+	}
+	if len(req.Reason) > 4096 {
+		details["reason"] = "reason must be at most 4096 characters"
+	}
+	return details
+}
+
+// resolveActor returns the audit actor of the transition: the request body
+// value when present, otherwise the authenticated human principal.
+func (h *RunHandler) resolveActor(ctx context.Context, requested string) (string, error) {
+	actor := strings.TrimSpace(requested)
+	if actor == "" {
+		authorID, err := identity.AuthorID(ctx)
+		if err != nil {
+			return "", err
+		}
+		actor = sdkaudit.ActorPrefixHuman + authorID.String()
+	}
+	if err := sdkaudit.ValidateActor(actor); err != nil {
+		return "", err
+	}
+	return actor, nil
+}
+
+func validateCreate(req *domain.CreateRunRequest) map[string]string {
+	details := map[string]string{}
+	if strings.TrimSpace(req.Name) == "" {
+		details["name"] = "name is required"
+	} else if len(req.Name) > 256 {
+		details["name"] = "name must be at most 256 characters"
+	}
+	if strings.TrimSpace(req.TeamName) == "" {
+		details["team_name"] = "team_name is required"
+	} else if len(req.TeamName) > 128 {
+		details["team_name"] = "team_name must be at most 128 characters"
+	}
+	if strings.TrimSpace(req.ProcessName) == "" {
+		details["process_name"] = "process_name is required"
+	} else if len(req.ProcessName) > 128 {
+		details["process_name"] = "process_name must be at most 128 characters"
+	}
+	if strings.TrimSpace(req.IdempotencyKey) == "" {
+		details["idempotency_key"] = "idempotency_key is required"
+	} else if len(req.IdempotencyKey) > 256 {
+		details["idempotency_key"] = "idempotency_key must be at most 256 characters"
+	}
+	if len(req.Goal) > 4096 {
+		details["goal"] = "goal must be at most 4096 characters"
+	}
+	return details
+}
+
+// specsSnapshot is the JSON pinned at run start (ADR-027 point 6). It carries
+// the versions the API can resolve from the registry; fields the registry does
+// not expose yet (model_profiles, knowledge_snapshot_id, slp/slpr/am versions)
+// are omitted rather than invented.
+type specsSnapshot struct {
+	TeamVersion    string        `json:"team_version"`
+	ProcessVersion string        `json:"process_version"`
+	RoleVersions   []RoleVersion `json:"role_versions"`
+}
+
+func buildSnapshot(resolved ResolvedVersions) ([]byte, error) {
+	return json.Marshal(specsSnapshot{
+		TeamVersion:    resolved.TeamVersion,
+		ProcessVersion: resolved.ProcessVersion,
+		RoleVersions:   resolved.RoleVersions,
+	})
+}
+
+// runInput mirrors the JSON shape of the worker's workflow.RunInput. The API
+// cannot import the worker module, so the wire contract is replicated here.
+type runInput struct {
+	WorkspaceID    uuid.UUID `json:"workspace_id"`
+	RunID          uuid.UUID `json:"run_id,omitempty"`
+	IdempotencyKey string    `json:"idempotency_key"`
+	Name           string    `json:"name"`
+	Goal           string    `json:"goal,omitempty"`
+	RequestedBy    uuid.UUID `json:"requested_by,omitempty"`
+	SpecsSnapshot  []byte    `json:"specs_snapshot,omitempty"`
+}
+
+// transitionSignal mirrors the JSON shape of the worker's TransitionCommand.
+type transitionSignal struct {
+	To     string `json:"to"`
+	Actor  string `json:"actor,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
+func parseID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "id must be a valid UUID")
+		return uuid.Nil, false
+	}
+	return id, true
+}
