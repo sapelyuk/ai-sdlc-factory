@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	temporalclient "go.temporal.io/sdk/client"
 
@@ -66,6 +67,7 @@ type fakeWorkflow struct {
 	signalCalls  int
 	lastExecID   string
 	lastQueue    string
+	lastExecOpts temporalclient.StartWorkflowOptions
 	lastExecArg  interface{}
 	lastSignalID string
 	lastSignal   string
@@ -76,6 +78,7 @@ func (f *fakeWorkflow) ExecuteWorkflow(_ context.Context, options temporalclient
 	f.executeCalls++
 	f.lastExecID = options.ID
 	f.lastQueue = options.TaskQueue
+	f.lastExecOpts = options
 	if len(args) > 0 {
 		f.lastExecArg = args[0]
 	}
@@ -211,6 +214,10 @@ func TestCreate_201StartsWorkflowWithDerivedRunID(t *testing.T) {
 	}
 	if len(input.SpecsSnapshot) == 0 {
 		t.Error("SpecsSnapshot must be pinned on the run input")
+	}
+	// MN-3: verify IDReusePolicy is set to allow duplicates only for failed runs.
+	if opts := wf.lastExecOpts; opts.WorkflowIDReusePolicy != enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY {
+		t.Errorf("WorkflowIDReusePolicy = %v, want ALLOW_DUPLICATE_FAILED_ONLY", opts.WorkflowIDReusePolicy)
 	}
 	run := decode[domain.Run](t, rec)
 	if run.ID != wantRunID || run.Status != "idea" || run.Outcome != "running" {
@@ -485,6 +492,47 @@ func TestCreateTransition_503SignalFails(t *testing.T) {
 	detail := legalRun()
 	repo := &fakeRepo{detail: detail}
 	wf := &fakeWorkflow{signalErr: errors.New("unavailable")}
+	h, _ := newHandler(t, repo, wf, nil, nil)
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/transitions",
+		`{"to":"research"}`, true)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCreateTransition_409SignalNotFound(t *testing.T) {
+	// SignalWorkflow returns serviceerror.NotFound when the workflow execution
+	// is already completed or never existed. This is a client-side conflict
+	// (not a Temporal outage), so the handler returns 409.
+	detail := legalRun()
+	repo := &fakeRepo{detail: detail}
+	wf := &fakeWorkflow{signalErr: serviceerror.NewNotFound("workflow execution already completed")}
+	h, _ := newHandler(t, repo, wf, nil, nil)
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/transitions",
+		`{"to":"research"}`, true)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409: %s", rec.Code, rec.Body.String())
+	}
+	// Signal was attempted (fake incremented counter) but the transition is not accepted.
+	if wf.signalCalls != 1 {
+		t.Errorf("SignalWorkflow was called = %d (signal attempted), but transition must not be accepted", wf.signalCalls)
+	}
+	// Body must NOT contain an accepted transition response.
+	var accepted domain.TransitionAccepted
+	if err := json.Unmarshal(rec.Body.Bytes(), &accepted); err == nil && accepted.Status == "accepted" {
+		t.Error("response body should not contain accepted transition for NotFound signal error")
+	}
+}
+
+func TestCreateTransition_503SignalUnavailable(t *testing.T) {
+	// Temporal Unavailable (connection/timeout) → 503, not 409.
+	detail := legalRun()
+	repo := &fakeRepo{detail: detail}
+	wf := &fakeWorkflow{signalErr: serviceerror.NewUnavailable("connection refused")}
 	h, _ := newHandler(t, repo, wf, nil, nil)
 	router := newTestRouter(h)
 
