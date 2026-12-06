@@ -11,7 +11,6 @@ import (
 type fakeClient struct {
 	healthErr    error
 	closed       bool
-	dialedCalls  int
 	executeCalls int
 	signalCalls  int
 }

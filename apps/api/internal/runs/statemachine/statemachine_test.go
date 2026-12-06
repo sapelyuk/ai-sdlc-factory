@@ -84,14 +84,14 @@ func TestHasState(t *testing.T) {
 
 func TestParseRejectsMalformedContract(t *testing.T) {
 	cases := map[string]string{
-		"invalid json":       `{`,
-		"missing version":    `{"states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
-		"no states":          `{"version":"1.0","states":[],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
-		"no transitions":     `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[]}`,
-		"unknown from":       `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"3.1","from":"nope","to":"idea","initiator":"run_workflow"}]}`,
-		"unknown to":         `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"3.1","from":"idea","to":"nope","initiator":"run_workflow"}]}`,
-		"duplicate pair":     `{"version":"1.0","states":[{"id":"idea","label":"Idea"},{"id":"research","label":"Research"}],"transitions":[{"id":"3.1","from":"idea","to":"research","initiator":"run_workflow"},{"id":"3.1b","from":"idea","to":"research","initiator":"run_workflow"}]}`,
-		"duplicate state":    `{"version":"1.0","states":[{"id":"idea","label":"Idea"},{"id":"idea","label":"Idea2"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
+		"invalid json":        `{`,
+		"missing version":     `{"states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
+		"no states":           `{"version":"1.0","states":[],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
+		"no transitions":      `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[]}`,
+		"unknown from":        `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"3.1","from":"nope","to":"idea","initiator":"run_workflow"}]}`,
+		"unknown to":          `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"3.1","from":"idea","to":"nope","initiator":"run_workflow"}]}`,
+		"duplicate pair":      `{"version":"1.0","states":[{"id":"idea","label":"Idea"},{"id":"research","label":"Research"}],"transitions":[{"id":"3.1","from":"idea","to":"research","initiator":"run_workflow"},{"id":"3.1b","from":"idea","to":"research","initiator":"run_workflow"}]}`,
+		"duplicate state":     `{"version":"1.0","states":[{"id":"idea","label":"Idea"},{"id":"idea","label":"Idea2"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
 		"empty transition id": `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
 	}
 	for name, payload := range cases {

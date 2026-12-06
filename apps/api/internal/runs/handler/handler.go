@@ -385,11 +385,7 @@ type specsSnapshot struct {
 }
 
 func buildSnapshot(resolved ResolvedVersions) ([]byte, error) {
-	return json.Marshal(specsSnapshot{
-		TeamVersion:    resolved.TeamVersion,
-		ProcessVersion: resolved.ProcessVersion,
-		RoleVersions:   resolved.RoleVersions,
-	})
+	return json.Marshal(specsSnapshot(resolved))
 }
 
 // runInput mirrors the JSON shape of the worker's workflow.RunInput. The API

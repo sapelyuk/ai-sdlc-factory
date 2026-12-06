@@ -48,8 +48,8 @@ type Contract struct {
 var ErrInvalidContract = fmt.Errorf("statemachine: invalid contract")
 
 type wireContract struct {
-	Version     string `json:"version"`
-	States      []struct {
+	Version string `json:"version"`
+	States  []struct {
 		ID    string `json:"id"`
 		Label string `json:"label"`
 	} `json:"states"`
