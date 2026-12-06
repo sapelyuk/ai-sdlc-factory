@@ -967,6 +967,12 @@ paths:
           description: Filter by SDLC state.
           schema:
             $ref: "#/components/schemas/RunStatus"
+        - name: outcome
+          in: query
+          required: false
+          description: Filter by how the run ended.
+          schema:
+            $ref: "#/components/schemas/RunOutcome"
       responses:
         "200":
           description: Runs in the active workspace.
