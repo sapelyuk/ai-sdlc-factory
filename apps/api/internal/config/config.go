@@ -17,6 +17,13 @@ type Config struct {
 	JWTDuration       time.Duration
 	AllowLegacyAuth   bool
 	DeploymentProfile string
+
+	// TemporalHost is the Temporal server gRPC address the API dials to start
+	// RunWorkflow and signal transition requests (ADR-028 point 1).
+	TemporalHost string
+	// TemporalTaskQueue is the task queue RunWorkflow is started on. It must
+	// match the queue the worker polls (issue #163).
+	TemporalTaskQueue string
 }
 
 // Load reads configuration from environment variables.
@@ -60,6 +67,15 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("ALLOW_LEGACY_AUTH is only permitted in the local-dev deployment profile")
 	}
 
+	temporalHost := os.Getenv("TEMPORAL_HOST")
+	if temporalHost == "" {
+		temporalHost = "temporal:7233"
+	}
+	temporalTaskQueue := os.Getenv("AI_TEMPORAL_TASK_QUEUE")
+	if temporalTaskQueue == "" {
+		temporalTaskQueue = "ai-sdlc-factory"
+	}
+
 	return &Config{
 		DatabaseURL:       dbURL,
 		Port:              port,
@@ -68,6 +84,8 @@ func Load() (*Config, error) {
 		JWTDuration:       jwtDuration,
 		AllowLegacyAuth:   allowLegacy,
 		DeploymentProfile: deploymentProfile,
+		TemporalHost:      temporalHost,
+		TemporalTaskQueue: temporalTaskQueue,
 	}, nil
 }
 

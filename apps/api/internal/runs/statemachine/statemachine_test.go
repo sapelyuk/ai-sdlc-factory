@@ -1,0 +1,156 @@
+package statemachine
+
+import (
+	"encoding/json"
+	"errors"
+	"testing"
+)
+
+// loadContract loads the canonical contract used by the API in production.
+func loadContract(t *testing.T) *Contract {
+	t.Helper()
+	path, err := LocateContract()
+	if err != nil {
+		t.Fatalf("LocateContract: %v", err)
+	}
+	c, err := LoadFile(path)
+	if err != nil {
+		t.Fatalf("LoadFile(%s): %v", path, err)
+	}
+	return c
+}
+
+// TestContractParityWithJSON is the contract test of the API validator: every
+// documented transition of sdlc_transitions.json is accepted and the table has
+// the 15 states and 15 transitions of ADR-027 point 2. A drift between the
+// handler guard and the JSON fails this test.
+func TestContractParityWithJSON(t *testing.T) {
+	c := loadContract(t)
+	if len(c.States) != 15 {
+		t.Fatalf("contract has %d states, want 15", len(c.States))
+	}
+	if len(c.Transitions) != 15 {
+		t.Fatalf("contract has %d transitions, want 15", len(c.Transitions))
+	}
+	for _, tr := range c.Transitions {
+		got, ok := c.Find(tr.From, tr.To)
+		if !ok {
+			t.Errorf("Find(%q, %q) = false, want the documented transition %s", tr.From, tr.To, tr.ID)
+			continue
+		}
+		if got.ID != tr.ID {
+			t.Errorf("Find(%q, %q).ID = %q, want %q", tr.From, tr.To, got.ID, tr.ID)
+		}
+	}
+}
+
+// TestIllegalPairsRejected guards the other half of the guard: undocumented
+// pairs must never be reported as legal.
+func TestIllegalPairsRejected(t *testing.T) {
+	c := loadContract(t)
+	illegal := [][2]string{
+		{"idea", "qa"},
+		{"research", "design"},
+		{"monitoring", "idea"},
+		{"requirements", "requirements"},
+		{"", "idea"},
+		{"idea", ""},
+	}
+	for _, pair := range illegal {
+		if _, ok := c.Find(pair[0], pair[1]); ok {
+			t.Errorf("Find(%q, %q) = true, want false", pair[0], pair[1])
+		}
+	}
+}
+
+func TestHasState(t *testing.T) {
+	c := loadContract(t)
+	for _, s := range c.States {
+		if !c.HasState(s.ID) {
+			t.Errorf("HasState(%q) = false, want true", s.ID)
+		}
+	}
+	if c.HasState("done") {
+		t.Error("HasState(done) = true, want false")
+	}
+	var nilContract *Contract
+	if nilContract.HasState("idea") {
+		t.Error("nil contract must not report a state")
+	}
+	if _, ok := nilContract.Find("idea", "research"); ok {
+		t.Error("nil contract must not report a transition")
+	}
+}
+
+func TestParseRejectsMalformedContract(t *testing.T) {
+	cases := map[string]string{
+		"invalid json":        `{`,
+		"missing version":     `{"states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
+		"no states":           `{"version":"1.0","states":[],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
+		"no transitions":      `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[]}`,
+		"unknown from":        `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"3.1","from":"nope","to":"idea","initiator":"run_workflow"}]}`,
+		"unknown to":          `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"3.1","from":"idea","to":"nope","initiator":"run_workflow"}]}`,
+		"duplicate pair":      `{"version":"1.0","states":[{"id":"idea","label":"Idea"},{"id":"research","label":"Research"}],"transitions":[{"id":"3.1","from":"idea","to":"research","initiator":"run_workflow"},{"id":"3.1b","from":"idea","to":"research","initiator":"run_workflow"}]}`,
+		"duplicate state":     `{"version":"1.0","states":[{"id":"idea","label":"Idea"},{"id":"idea","label":"Idea2"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
+		"empty transition id": `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
+	}
+	for name, payload := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(payload)); err == nil {
+				t.Fatal("Parse() error = nil, want an invalid contract error")
+			}
+		})
+	}
+}
+
+func TestParseAcceptsNullGate(t *testing.T) {
+	payload := `{"version":"1.0","states":[{"id":"idea","label":"Idea"},{"id":"research","label":"Research"}],"transitions":[{"id":"3.1","from":"idea","to":"research","initiator":"run_workflow","gate":null}]}`
+	c, err := Parse([]byte(payload))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	tr, ok := c.Find("idea", "research")
+	if !ok {
+		t.Fatal("Find(idea, research) = false, want true")
+	}
+	if tr.Gate != "" {
+		t.Errorf("gate = %q, want empty string for JSON null", tr.Gate)
+	}
+}
+
+func TestLoadFileErrors(t *testing.T) {
+	if _, err := LoadFile(""); !errors.Is(err, ErrInvalidContract) {
+		t.Errorf("LoadFile(\"\") error = %v, want ErrInvalidContract", err)
+	}
+	if _, err := LoadFile("does-not-exist.json"); err == nil {
+		t.Error("LoadFile(missing) error = nil, want error")
+	}
+}
+
+func TestLocateContractEnvOverride(t *testing.T) {
+	t.Setenv("SDLC_CONTRACT_PATH", "/custom/contract.json")
+	got, err := LocateContract()
+	if err != nil {
+		t.Fatalf("LocateContract: %v", err)
+	}
+	if got != "/custom/contract.json" {
+		t.Errorf("LocateContract() = %q, want the SDLC_CONTRACT_PATH value", got)
+	}
+}
+
+// TestContractJSONHas15States is a redundant explicit guard against a contract
+// edit that drops a state without changing the transition count.
+func TestContractJSONHas15States(t *testing.T) {
+	c := loadContract(t)
+	raw, err := json.Marshal(c.States)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var states []State
+	if err := json.Unmarshal(raw, &states); err != nil {
+		t.Fatal(err)
+	}
+	if len(states) != 15 {
+		t.Fatalf("states = %d, want 15", len(states))
+	}
+}
