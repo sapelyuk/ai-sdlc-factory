@@ -5,21 +5,20 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { DragEndEvent, DragStartEvent } from '@dnd-kit/core'
 import { KanbanBoard } from '@/components/board/KanbanBoard'
 import { AuthContext } from '@/lib/auth-context'
-import { FIXTURE_RUNS, listRuns, recordTransition, type Run } from '@/lib/tasks'
-import type { RunStatus } from '@/lib/sdlc'
+import {
+  FIXTURE_RUNS,
+  createFixtureBoardClient,
+  listRuns,
+  recordTransition,
+  withTransitionGuard,
+  type Run,
+} from '@/lib/tasks'
 
 const harness = vi.hoisted(() => ({
   onDragStart: undefined as ((event: DragStartEvent) => void) | undefined,
   onDragEnd: undefined as ((event: DragEndEvent) => void) | undefined,
   onDragCancel: undefined as (() => void) | undefined,
   overId: null as string | null,
-  original: {
-    listRuns: undefined as ((token: string) => Promise<Run[]>) | undefined,
-    recordTransition:
-      undefined as
-        | ((token: string, runId: string, to: RunStatus) => Promise<Run>)
-        | undefined,
-  },
 }))
 
 vi.mock('@dnd-kit/core', () => ({
@@ -52,12 +51,10 @@ vi.mock('@dnd-kit/core', () => ({
 
 vi.mock('@/lib/tasks', async (importOriginal) => {
   const original = await importOriginal<typeof import('@/lib/tasks')>()
-  harness.original.listRuns = original.listRuns
-  harness.original.recordTransition = original.recordTransition
   return {
     ...original,
-    listRuns: vi.fn(original.listRuns),
-    recordTransition: vi.fn(original.recordTransition),
+    listRuns: vi.fn(),
+    recordTransition: vi.fn(),
   }
 })
 
@@ -105,8 +102,13 @@ beforeEach(() => {
   harness.onDragEnd = undefined
   harness.onDragCancel = undefined
   harness.overId = null
-  vi.mocked(listRuns).mockImplementation(harness.original.listRuns!)
-  vi.mocked(recordTransition).mockImplementation(harness.original.recordTransition!)
+  // The production default is HTTP; the board tests run on the explicit
+  // fixture client (owner decision on #163 AC3).
+  const fixture = withTransitionGuard(createFixtureBoardClient())
+  vi.mocked(listRuns).mockImplementation((token) => fixture.listRuns(token))
+  vi.mocked(recordTransition).mockImplementation((token, runId, to) =>
+    fixture.recordTransition(token, runId, to),
+  )
 })
 
 afterEach(() => {
@@ -148,18 +150,44 @@ describe('KanbanBoard', () => {
     vi.mocked(listRuns).mockRejectedValue(new Error('HTTP 500'))
     renderBoard()
 
-    expect(await screen.findByText('Failed to load the board')).toBeInTheDocument()
+    expect(await screen.findByText('Failed to load the board: HTTP 500')).toBeInTheDocument()
   })
 
-  it('calls the transition seam and moves the card on a documented drop (AC2)', async () => {
+  it('shows a permission error when the API denies access to runs', async () => {
+    vi.mocked(listRuns).mockRejectedValue(
+      new Error('insufficient role: requires viewer'),
+    )
+    renderBoard()
+
+    expect(
+      await screen.findByText('Failed to load the board: insufficient role: requires viewer'),
+    ).toBeInTheDocument()
+  })
+
+  it('marks an accepted transition pending and moves the card on refetch (AC2)', async () => {
     const inDevRun = { ...FIXTURE_RUNS[0] }
     const movedRun: Run = {
       ...inDevRun,
       status: 'code_review',
       updated_at: '2026-11-25T00:00:00Z',
     }
-    vi.mocked(listRuns).mockResolvedValue([inDevRun])
-    vi.mocked(recordTransition).mockResolvedValue(movedRun)
+    // The first read shows the run in in_dev; the refetch triggered after the
+    // 202 answer is held open so the pending marker is observable, then it
+    // returns the run as RunWorkflow applied the transition.
+    let resolveRefetch!: (runs: Run[]) => void
+    const refetch = new Promise<Run[]>((resolve) => {
+      resolveRefetch = resolve
+    })
+    let boardReads = 0
+    vi.mocked(listRuns).mockImplementation(() => {
+      boardReads += 1
+      return boardReads === 1 ? Promise.resolve([inDevRun]) : refetch
+    })
+    vi.mocked(recordTransition).mockResolvedValue({
+      status: 'accepted',
+      run_id: inDevRun.id,
+      to: 'code_review',
+    })
     renderBoard()
 
     await screen.findByTestId('column-in_dev')
@@ -167,8 +195,24 @@ describe('KanbanBoard', () => {
     drop(inDevRun.id, 'code_review')
 
     await waitFor(() =>
-      expect(recordTransition).toHaveBeenCalledWith('test-token', inDevRun.id, 'code_review'),
+      expect(recordTransition).toHaveBeenCalledWith(
+        'test-token',
+        inDevRun.id,
+        'code_review',
+      ),
     )
+
+    // 202 semantics: the card is not moved client-side; the board marks the
+    // transition pending and refetches the board query.
+    expect(await screen.findByTestId('transition-pending')).toHaveTextContent(
+      'Transition to CodeReview accepted',
+    )
+    expect(
+      within(screen.getByTestId('column-in_dev')).getByText(inDevRun.name),
+    ).toBeInTheDocument()
+
+    resolveRefetch([movedRun])
+
     await waitFor(() =>
       expect(
         within(screen.getByTestId('column-code_review')).getByText(inDevRun.name),
@@ -177,6 +221,10 @@ describe('KanbanBoard', () => {
     expect(
       within(screen.getByTestId('column-in_dev')).queryByText(inDevRun.name),
     ).not.toBeInTheDocument()
+    // The pending marker clears once the refetched board shows the new status.
+    await waitFor(() =>
+      expect(screen.queryByTestId('transition-pending')).not.toBeInTheDocument(),
+    )
     expect(screen.queryByText(/Transition rejected/)).not.toBeInTheDocument()
   })
 
@@ -222,8 +270,9 @@ describe('KanbanBoard', () => {
   })
 
   it('rejects an undocumented drop and keeps the card in place', async () => {
-    // Uses the real fixture client: run-0001 is in_dev and in_dev -> qa is not
-    // one of the 15 documented transitions.
+    // Uses the guarded fixture client from beforeEach: run-0001 is in_dev and
+    // in_dev -> qa is not one of the 15 documented transitions, so the seam
+    // guard rejects it before any transition request goes out.
     renderBoard()
 
     const inDevColumn = await screen.findByTestId('column-in_dev')
@@ -237,6 +286,21 @@ describe('KanbanBoard', () => {
     expect(
       within(screen.getByTestId('column-qa')).queryByText('SDLC kanban board'),
     ).not.toBeInTheDocument()
+  })
+
+  it('shows the API permission error when a transition is forbidden', async () => {
+    vi.mocked(recordTransition).mockRejectedValue(
+      new Error('insufficient role: requires operator'),
+    )
+    renderBoard()
+
+    await screen.findByTestId('column-in_dev')
+    dragStart(FIXTURE_RUNS[0].id)
+    drop(FIXTURE_RUNS[0].id, 'code_review')
+
+    expect(
+      await screen.findByText('Transition rejected: insufficient role: requires operator'),
+    ).toBeInTheDocument()
   })
 
   it('highlights the hovered column and re-enables columns when the drag is cancelled', async () => {
@@ -267,6 +331,7 @@ describe('KanbanBoard', () => {
     dragStart(FIXTURE_RUNS[0].id)
     drop(FIXTURE_RUNS[0].id, null)
     drop(FIXTURE_RUNS[0].id, 'in_dev')
+    drop(FIXTURE_RUNS[0].id, 'unknown-status')
     drop('unknown-run', 'code_review')
 
     expect(recordTransition).not.toHaveBeenCalled()
