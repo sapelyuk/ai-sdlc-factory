@@ -21,36 +21,6 @@ export interface Run {
 }
 
 /**
- * A human-approval gate (OpenAPI `ApprovalRequest`). `RunDetail.pending_gate`
- * carries the newest pending row of a run.
- */
-export interface ApprovalRequest {
-  id: string
-  task_run_id?: string | null
-  stage_run_id?: string | null
-  run_id?: string | null
-  workspace_id: string
-  gate_name: string
-  status: 'pending' | 'approved' | 'rejected' | 'expired'
-  requested_by: string
-  approved_by?: string | null
-  risk_level?: 'R0' | 'R1' | 'R2' | 'R3'
-  deadline_at?: string | null
-  context?: Record<string, unknown>
-  workflow_id?: string
-  comment?: string
-  created_at: string
-  updated_at?: string
-  decided_at?: string | null
-}
-
-/** A single run as returned by `GET /api/v1/runs/{id}` (OpenAPI `RunDetail`). */
-export interface RunDetail extends Run {
-  specs_snapshot?: Record<string, unknown> | null
-  pending_gate?: ApprovalRequest | null
-}
-
-/**
  * Body of the `202 Accepted` answer of `POST /api/v1/runs/{id}/transitions`
  * (OpenAPI `TransitionAccepted`): the signal reached the workflow, the status
  * changes asynchronously.
@@ -66,20 +36,54 @@ export interface TransitionAccepted {
  * implementation is the production default, the fixture implementation below
  * stays exported for tests (owner decision on #163 AC3: fixture kept as an
  * explicit option, not behind a runtime flag).
+ *
+ * Every client is wrapped with `withTransitionGuard` before use, so the
+ * legal-transition guard applies to any implementation behind the seam (#168
+ * AC1). The seam carries only the target status: the POST body is `{to}`, as
+ * required by OpenAPI `TransitionRequest` (owner decision on #186).
  */
 export interface BoardClient {
   listRuns(token: string): Promise<Run[]>
   recordTransition(
     token: string,
     runId: string,
-    from: RunStatus,
     to: RunStatus,
   ): Promise<TransitionAccepted>
 }
 
-function assertLegalTransition(from: RunStatus, to: RunStatus): void {
-  if (!isLegalTransition(from, to)) {
-    throw new Error(`Illegal transition: ${from} -> ${to}`)
+/**
+ * Wraps any `BoardClient` with the shared legal-transition guard (#168 AC1).
+ *
+ * The guard runs once, before the transition is delegated to the inner client,
+ * and keeps `lib/sdlc.ts` (`isLegalTransition`) as the single source of truth
+ * for the documented transitions (SDLC_STATE_MACHINE.md section 3).
+ *
+ * The seam no longer carries the source status (#186: `TransitionRequest` is
+ * `{to, actor?, reason?}`), so the wrapper reads the current run status through
+ * the inner `listRuns`. This keeps the guard correct for every implementation
+ * without hidden state. The API stays the authority: it re-validates the pair
+ * and answers 409 when the status changed between the read and the transition
+ * signal (ADR-028).
+ */
+export function withTransitionGuard(client: BoardClient): BoardClient {
+  return {
+    listRuns: (token) => client.listRuns(token),
+
+    async recordTransition(
+      token: string,
+      runId: string,
+      to: RunStatus,
+    ): Promise<TransitionAccepted> {
+      const runs = await client.listRuns(token)
+      const run = runs.find((item) => item.id === runId)
+      if (!run) {
+        throw new Error(`Unknown run: ${runId}`)
+      }
+      if (!isLegalTransition(run.status, to)) {
+        throw new Error(`Illegal transition: ${run.status} -> ${to}`)
+      }
+      return client.recordTransition(token, runId, to)
+    },
   }
 }
 
@@ -142,9 +146,9 @@ export const FIXTURE_RUNS: readonly Run[] = [
 
 /**
  * In-memory fixture client, kept as an explicit option for unit tests (owner
- * decision on #163 AC3; there is no storybook in apps/web). A transition is
- * applied only when SDLC_STATE_MACHINE.md section 3 documents it; anything
- * else is rejected and the run keeps its status.
+ * decision on #163 AC3; there is no storybook in apps/web). It stands in for
+ * the server: transition legality is enforced by `withTransitionGuard` at the
+ * seam, not here (#168 AC1, #186).
  */
 export function createFixtureBoardClient(seed: readonly Run[] = FIXTURE_RUNS): BoardClient {
   const runs: Run[] = seed.map((run) => ({ ...run }))
@@ -157,17 +161,12 @@ export function createFixtureBoardClient(seed: readonly Run[] = FIXTURE_RUNS): B
     async recordTransition(
       _token: string,
       runId: string,
-      from: RunStatus,
       to: RunStatus,
     ): Promise<TransitionAccepted> {
       const run = runs.find((item) => item.id === runId)
       if (!run) {
         throw new Error(`Unknown run: ${runId}`)
       }
-      if (run.status !== from) {
-        throw new Error(`Run status changed: expected ${from}, found ${run.status}`)
-      }
-      assertLegalTransition(from, to)
       run.status = to
       run.updated_at = new Date().toISOString()
       return { status: 'accepted', run_id: runId, to }
@@ -233,10 +232,8 @@ export function createHttpBoardClient(options: HttpBoardClientOptions): BoardCli
     async recordTransition(
       token: string,
       runId: string,
-      from: RunStatus,
       to: RunStatus,
     ): Promise<TransitionAccepted> {
-      assertLegalTransition(from, to)
       const response = await fetch(`${base}${options.transitionPath(runId)}`, {
         method: 'POST',
         headers: {
@@ -256,11 +253,14 @@ export function createHttpBoardClient(options: HttpBoardClientOptions): BoardCli
 }
 
 // Production default — the board talks to the runs/transitions REST API
-// (#183). `createFixtureBoardClient` stays exported for tests.
-const defaultClient: BoardClient = createHttpBoardClient({
-  runsPath: '/v1/runs',
-  transitionPath: (runId) => `/v1/runs/${runId}/transitions`,
-})
+// (#183), with the shared transition guard applied at the seam (#168 AC1).
+// `createFixtureBoardClient` stays exported for tests.
+const defaultClient: BoardClient = withTransitionGuard(
+  createHttpBoardClient({
+    runsPath: '/v1/runs',
+    transitionPath: (runId) => `/v1/runs/${runId}/transitions`,
+  }),
+)
 
 export function listRuns(token: string): Promise<Run[]> {
   return defaultClient.listRuns(token)
@@ -269,8 +269,7 @@ export function listRuns(token: string): Promise<Run[]> {
 export function recordTransition(
   token: string,
   runId: string,
-  from: RunStatus,
   to: RunStatus,
 ): Promise<TransitionAccepted> {
-  return defaultClient.recordTransition(token, runId, from, to)
+  return defaultClient.recordTransition(token, runId, to)
 }

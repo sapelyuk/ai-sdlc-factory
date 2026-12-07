@@ -36,8 +36,8 @@ export function KanbanBoard() {
   })
 
   const transition = useMutation({
-    mutationFn: ({ runId, from, to }: { runId: string; from: RunStatus; to: RunStatus }) =>
-      recordTransition(token!, runId, from, to),
+    mutationFn: ({ runId, to }: { runId: string; to: RunStatus }) =>
+      recordTransition(token!, runId, to),
     // The API answers 202 (TransitionAccepted): RunWorkflow applies the state
     // change asynchronously (ADR-027 point 1). The board marks the transition
     // pending and refetches the board query instead of moving the card itself.
@@ -79,10 +79,11 @@ export function KanbanBoard() {
     if (!run || typeof target !== 'string' || !isKnownStatus(target) || run.status === target) {
       return
     }
-    // The API validates the transition against the machine-readable table and
-    // answers 409 for an undocumented pair (ADR-028); the board surfaces that
-    // rejection instead of moving the card.
-    transition.mutate({ runId: run.id, from: run.status, to: target })
+    // The shared seam guard (`withTransitionGuard`) re-reads the run status and
+    // rejects undocumented pairs before the request; the API re-validates and
+    // answers 409 when the status changed concurrently (ADR-028). The board
+    // surfaces that rejection instead of moving the card.
+    transition.mutate({ runId: run.id, to: target })
   }
 
   if (isLoading) {

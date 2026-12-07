@@ -5,7 +5,14 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { DragEndEvent, DragStartEvent } from '@dnd-kit/core'
 import { KanbanBoard } from '@/components/board/KanbanBoard'
 import { AuthContext } from '@/lib/auth-context'
-import { FIXTURE_RUNS, createFixtureBoardClient, listRuns, recordTransition, type Run } from '@/lib/tasks'
+import {
+  FIXTURE_RUNS,
+  createFixtureBoardClient,
+  listRuns,
+  recordTransition,
+  withTransitionGuard,
+  type Run,
+} from '@/lib/tasks'
 
 const harness = vi.hoisted(() => ({
   onDragStart: undefined as ((event: DragStartEvent) => void) | undefined,
@@ -97,10 +104,10 @@ beforeEach(() => {
   harness.overId = null
   // The production default is HTTP; the board tests run on the explicit
   // fixture client (owner decision on #163 AC3).
-  const fixture = createFixtureBoardClient()
+  const fixture = withTransitionGuard(createFixtureBoardClient())
   vi.mocked(listRuns).mockImplementation((token) => fixture.listRuns(token))
-  vi.mocked(recordTransition).mockImplementation((token, runId, from, to) =>
-    fixture.recordTransition(token, runId, from, to),
+  vi.mocked(recordTransition).mockImplementation((token, runId, to) =>
+    fixture.recordTransition(token, runId, to),
   )
 })
 
@@ -191,7 +198,6 @@ describe('KanbanBoard', () => {
       expect(recordTransition).toHaveBeenCalledWith(
         'test-token',
         inDevRun.id,
-        'in_dev',
         'code_review',
       ),
     )
@@ -264,8 +270,9 @@ describe('KanbanBoard', () => {
   })
 
   it('rejects an undocumented drop and keeps the card in place', async () => {
-    // Uses the explicit fixture client from beforeEach: run-0001 is in_dev and
-    // in_dev -> qa is not one of the 15 documented transitions.
+    // Uses the guarded fixture client from beforeEach: run-0001 is in_dev and
+    // in_dev -> qa is not one of the 15 documented transitions, so the seam
+    // guard rejects it before any transition request goes out.
     renderBoard()
 
     const inDevColumn = await screen.findByTestId('column-in_dev')

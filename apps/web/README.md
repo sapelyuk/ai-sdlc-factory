@@ -49,8 +49,13 @@ npm run test
 ## Board data
 
 The Kanban board loads runs from `GET /api/v1/runs` and submits transitions to
-`POST /api/v1/runs/{id}/transitions`. The fixture client remains available for
-tests through `createFixtureBoardClient`.
+`POST /api/v1/runs/{id}/transitions`. The transition request body is `{to}`, as
+required by the OpenAPI `TransitionRequest` schema. Every client behind the
+`BoardClient` seam is wrapped with `withTransitionGuard`, which rejects
+undocumented transitions (see `lib/sdlc.ts` and
+`docs/architecture/SDLC_STATE_MACHINE.md` section 3) before the request is
+issued; the API re-validates and answers `409` on a concurrent change. The
+fixture client remains available for tests through `createFixtureBoardClient`.
 
 ## Structure
 
