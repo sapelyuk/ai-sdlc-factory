@@ -124,6 +124,10 @@ describe('fixture board client', () => {
 })
 
 describe('shared transition guard (#168 AC1)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
   it('rejects an undocumented transition for any client and never delegates it', async () => {
     // A plain mock client (not the fixture, not the HTTP implementation): the
     // guard must hold for every BoardClient behind the seam.
@@ -190,8 +194,6 @@ describe('shared transition guard (#168 AC1)', () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/v1/runs', {
       headers: { Authorization: 'Bearer token-1' },
     })
-
-    vi.unstubAllGlobals()
   })
 })
 
