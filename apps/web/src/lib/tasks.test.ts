@@ -4,15 +4,20 @@ import {
   createFixtureBoardClient,
   createHttpBoardClient,
   listRuns,
+  recordTransition,
   type Run,
+  type TransitionAccepted,
 } from '@/lib/tasks'
 import { useAuthStore } from '@/store/auth'
 import type { RunStatus } from '@/lib/sdlc'
 
 const IN_DEV_RUN: Run = {
   id: 'run-test',
+  workspace_id: 'ws-test',
   name: 'Board fixture',
   status: 'in_dev',
+  outcome: 'running',
+  created_at: '2026-11-23T10:00:00Z',
   updated_at: '2026-11-24T10:00:00Z',
 }
 
@@ -25,28 +30,27 @@ describe('fixture board client', () => {
     expect(runs).toEqual(FIXTURE_RUNS)
   })
 
-  it('is exposed to components through the default seam', async () => {
-    const runs = await listRuns('token')
-
-    expect(runs).toEqual(FIXTURE_RUNS)
-  })
-
-  it('records a documented transition and updates the run', async () => {
+  it('accepts a documented transition, applies it locally and returns TransitionAccepted', async () => {
     const client = createFixtureBoardClient([IN_DEV_RUN])
 
-    const updated = await client.recordTransition('token', IN_DEV_RUN.id, 'code_review')
+    const accepted = await client.recordTransition(
+      'token',
+      IN_DEV_RUN.id,
+      IN_DEV_RUN.status,
+      'code_review',
+    )
 
-    expect(updated.id).toBe(IN_DEV_RUN.id)
-    expect(updated.status).toBe('code_review')
-    expect(updated.updated_at).not.toBe(IN_DEV_RUN.updated_at)
+    expect(accepted).toEqual({ status: 'accepted', run_id: IN_DEV_RUN.id, to: 'code_review' })
 
     const runs = await client.listRuns('token')
     expect(runs[0].status).toBe('code_review')
+    expect(runs[0].updated_at).not.toBe(IN_DEV_RUN.updated_at)
   })
 
   it('accepts every transition in the machine-readable contract', async () => {
     const client = createFixtureBoardClient([{ ...IN_DEV_RUN, status: 'idea' }])
 
+    let from: RunStatus = 'idea'
     const chain: RunStatus[] = [
       'research',
       'requirements',
@@ -66,15 +70,21 @@ describe('fixture board client', () => {
     ]
 
     for (const to of chain) {
-      const updated = await client.recordTransition('token', IN_DEV_RUN.id, to)
-      expect(updated.status).toBe(to)
+      const accepted = await client.recordTransition('token', IN_DEV_RUN.id, from, to)
+      expect(accepted).toEqual({ status: 'accepted', run_id: IN_DEV_RUN.id, to })
+
+      const runs = await client.listRuns('token')
+      expect(runs[0].status).toBe(to)
+      from = to
     }
   })
 
   it('rejects an undocumented transition without moving the run', async () => {
     const client = createFixtureBoardClient([IN_DEV_RUN])
 
-    await expect(client.recordTransition('token', IN_DEV_RUN.id, 'qa')).rejects.toThrow(
+    await expect(
+      client.recordTransition('token', IN_DEV_RUN.id, IN_DEV_RUN.status, 'qa'),
+    ).rejects.toThrow(
       'Illegal transition: in_dev -> qa',
     )
 
@@ -85,9 +95,69 @@ describe('fixture board client', () => {
   it('rejects a transition for an unknown run', async () => {
     const client = createFixtureBoardClient([IN_DEV_RUN])
 
-    await expect(client.recordTransition('token', 'missing', 'code_review')).rejects.toThrow(
-      'Unknown run: missing',
+    await expect(
+      client.recordTransition('token', 'missing', IN_DEV_RUN.status, 'code_review'),
+    ).rejects.toThrow('Unknown run: missing')
+  })
+})
+
+describe('default client seam (HTTP, #163)', () => {
+  beforeEach(() => {
+    useAuthStore.getState().setAuth('expired-token', {
+      id: '1',
+      email: 'admin@example.com',
+      role: 'admin',
+    })
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    useAuthStore.getState().clearAuth()
+  })
+
+  it('routes listRuns through the HTTP client to /api/v1/runs', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(JSON.stringify([IN_DEV_RUN]), { status: 200 }),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const runs = await listRuns('token-1')
+
+    expect(runs).toEqual([IN_DEV_RUN])
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/runs', {
+      headers: { Authorization: 'Bearer token-1' },
+    })
+  })
+
+  it('routes recordTransition through the HTTP client to the transitions path', async () => {
+    const accepted: TransitionAccepted = {
+      status: 'accepted',
+      run_id: IN_DEV_RUN.id,
+      to: 'code_review',
+    }
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(accepted), { status: 202 }),
     )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await recordTransition(
+      'token-1',
+      IN_DEV_RUN.id,
+      IN_DEV_RUN.status,
+      'code_review',
+    )
+
+    expect(result).toEqual(accepted)
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/runs/run-test/transitions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-1',
+      },
+      body: JSON.stringify({ to: 'code_review' }),
+    })
   })
 })
 
@@ -142,6 +212,15 @@ describe('HTTP board client', () => {
     expect(useAuthStore.getState().token).toBe('expired-token')
   })
 
+  it('falls back to the status code when the error body carries no message', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: { code: 'x' } }), { status: 500 })),
+    )
+
+    await expect(createHttpBoardClient(HTTP_OPTS).listRuns('expired-token')).rejects.toThrow('HTTP 500')
+  })
+
   it('defaults to the /api base URL', async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify([]), { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
@@ -153,18 +232,25 @@ describe('HTTP board client', () => {
     })
   })
 
-  it('posts a transition and returns the updated run', async () => {
-    const updated = { ...IN_DEV_RUN, status: 'code_review' as const }
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(updated), { status: 200 }))
+  it('posts a transition and returns the 202 TransitionAccepted body', async () => {
+    const accepted: TransitionAccepted = {
+      status: 'accepted',
+      run_id: IN_DEV_RUN.id,
+      to: 'code_review',
+    }
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(accepted), { status: 202 }),
+    )
     vi.stubGlobal('fetch', fetchMock)
 
     const result = await createHttpBoardClient(HTTP_OPTS).recordTransition(
       'token-1',
       IN_DEV_RUN.id,
+      IN_DEV_RUN.status,
       'code_review',
     )
 
-    expect(result).toEqual(updated)
+    expect(result).toEqual(accepted)
     expect(fetchMock).toHaveBeenCalledWith('/api/v1/runs/run-test/transitions', {
       method: 'POST',
       headers: {
@@ -175,11 +261,93 @@ describe('HTTP board client', () => {
     })
   })
 
+  it('rejects undocumented transitions before sending an HTTP request', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(
+      createHttpBoardClient(HTTP_OPTS).recordTransition(
+        'token-1',
+        IN_DEV_RUN.id,
+        IN_DEV_RUN.status,
+        'qa',
+      ),
+    ).rejects.toThrow('Illegal transition: in_dev -> qa')
+
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('surfaces the API error message for a rejected legal transition (409)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: 'illegal transition from in_dev to qa' }), {
+          status: 409,
+        }),
+      ),
+    )
+
+    await expect(
+      createHttpBoardClient(HTTP_OPTS).recordTransition(
+        'token-1',
+        IN_DEV_RUN.id,
+        IN_DEV_RUN.status,
+        'code_review',
+      ),
+    ).rejects.toThrow('illegal transition from in_dev to qa')
+    expect(useAuthStore.getState().token).toBe('expired-token')
+  })
+
+  it('surfaces the API permission error (403)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: 'insufficient role: requires operator' }), {
+          status: 403,
+        }),
+      ),
+    )
+
+    await expect(
+      createHttpBoardClient(HTTP_OPTS).recordTransition(
+        'token-1',
+        IN_DEV_RUN.id,
+        IN_DEV_RUN.status,
+        'code_review',
+      ),
+    ).rejects.toThrow('insufficient role: requires operator')
+    expect(useAuthStore.getState().token).toBe('expired-token')
+  })
+
+  it('surfaces run not found (404) from a transition response', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: 'run not found' }), { status: 404 }),
+      ),
+    )
+
+    await expect(
+      createHttpBoardClient(HTTP_OPTS).recordTransition(
+        'token-1',
+        IN_DEV_RUN.id,
+        IN_DEV_RUN.status,
+        'code_review',
+      ),
+    ).rejects.toThrow('run not found')
+    expect(useAuthStore.getState().token).toBe('expired-token')
+  })
+
   it('clears auth when a transition responds with 401', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 401 })))
 
     await expect(
-      createHttpBoardClient(HTTP_OPTS).recordTransition('expired-token', IN_DEV_RUN.id, 'code_review'),
+      createHttpBoardClient(HTTP_OPTS).recordTransition(
+        'expired-token',
+        IN_DEV_RUN.id,
+        IN_DEV_RUN.status,
+        'code_review',
+      ),
     ).rejects.toThrow('HTTP 401')
     expect(useAuthStore.getState().token).toBeNull()
   })
@@ -188,7 +356,12 @@ describe('HTTP board client', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 422 })))
 
     await expect(
-      createHttpBoardClient(HTTP_OPTS).recordTransition('expired-token', IN_DEV_RUN.id, 'code_review'),
+      createHttpBoardClient(HTTP_OPTS).recordTransition(
+        'expired-token',
+        IN_DEV_RUN.id,
+        IN_DEV_RUN.status,
+        'code_review',
+      ),
     ).rejects.toThrow('HTTP 422')
     expect(useAuthStore.getState().token).toBe('expired-token')
   })

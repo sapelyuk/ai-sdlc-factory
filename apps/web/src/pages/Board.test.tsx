@@ -21,6 +21,17 @@ vi.mock('@dnd-kit/core', () => ({
   useSensors: (...sensors: unknown[]) => sensors,
 }))
 
+// The production default client is HTTP; the page test runs on the explicit
+// fixture client (owner decision on #163 AC3).
+vi.mock('@/lib/tasks', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/lib/tasks')>()
+  const fixture = original.createFixtureBoardClient()
+  return {
+    ...original,
+    listRuns: (token: string) => fixture.listRuns(token),
+  }
+})
+
 describe('Board page', () => {
   it('renders the page shell, the dashboard link and the board', async () => {
     const queryClient = new QueryClient({

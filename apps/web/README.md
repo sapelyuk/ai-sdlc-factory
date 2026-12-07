@@ -46,6 +46,12 @@ npm run test
 |---|---|---|
 | `VITE_API_URL` | `/api` | API endpoint prefix (for Docker: `/api`, for dev: Vite proxy) |
 
+## Board data
+
+The Kanban board loads runs from `GET /api/v1/runs` and submits transitions to
+`POST /api/v1/runs/{id}/transitions`. The fixture client remains available for
+tests through `createFixtureBoardClient`.
+
 ## Structure
 
 ```
