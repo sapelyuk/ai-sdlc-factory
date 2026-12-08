@@ -4,8 +4,8 @@ The `ai-sdlc-factory` documentation repository — a multi-agent development pla
 
 ## Structure
 
-- [`architecture/SYSTEM_DESIGN.md`](architecture/SYSTEM_DESIGN.md) — main architecture document (v1.2). Entry point for the executor AI agent.
-- [`architecture/ADR.md`](architecture/ADR.md) — architecture decision record registry (ADR-001…ADR-018).
+- [`architecture/SYSTEM_DESIGN.md`](architecture/SYSTEM_DESIGN.md) — main architecture document (v1.13). Entry point for the executor AI agent.
+- [`architecture/ADR.md`](architecture/ADR.md) — architecture decision record registry (ADR-001…ADR-028).
 - [`architecture/ONTOLOGY_SPEC.md`](architecture/ONTOLOGY_SPEC.md) — semantic layer specification (SLP / SLPr / AM).
 - [`architecture/SDLC_STATE_MACHINE.md`](architecture/SDLC_STATE_MACHINE.md) — task states, transitions, gates, and blocking conditions.
 - [`architecture/MCP_TOOLS.md`](architecture/MCP_TOOLS.md) — MCP tools registry organized by role.
