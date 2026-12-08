@@ -507,7 +507,9 @@ that does not match the executed transition.
    ended: `running`, `succeeded`, `failed` or `cancelled` (`TEXT` with a CHECK
    constraint, default `running`). The `runs.status` CHECK constraint is not
    changed: the 15 SDLC states remain the only values. The column is added by
-   an additive migration in Stage 2 of #169.
+   an additive migration in Stage 2 of #169. The workflow also writes
+   `cancelled` when a run is killed via the kill endpoint (CancelWorkflow,
+   ADR-028 §5).
 4. **Transition history comes from the audit log.** Every accepted transition
    writes an `audit_log` row with action `run_status_changed` and details
    `{run_id, stage_run_id, from, to, actor, gate, reason}`, aligned with the
@@ -568,8 +570,8 @@ that does not match the executed transition.
   rather than silently changing the row model.
 
 **References:** `SDLC_STATE_MACHINE.md` §2, §3, §4, §9; `SYSTEM_DESIGN.md`
-§7.1, §8.1; ADR-002 (Temporal), ADR-010 (plane separation), ADR-013 (R0-R3);
-issues #169, #163, #164, #40.
+§7.1, §8.1; ADR-002 (Temporal), ADR-010 (plane separation), ADR-013 (R0-R3),
+ADR-028 (kill switch, §5); issues #169, #163, #164, #40, #137.
 
 ---
 
@@ -587,8 +589,31 @@ The platform has no REST endpoint for listing runs or recording state transition
 2. **RBAC split.** Read endpoints (`GET /api/v1/runs`, `GET /api/v1/runs/{id}`, `GET /api/v1/runs/{id}/stages`, `GET /api/v1/stages/{id}/tasks`) require `viewer` or higher. Write endpoints (`POST /api/v1/runs`, `POST /api/v1/runs/{id}/transitions`) require `operator` or higher. The kill switch (`POST /api/v1/runs/{id}/kill`) requires `owner` or `admin` (R3, ADR-013) and is already declared in OpenAPI as contract-only.
 3. **Create-run body.** `POST /api/v1/runs` accepts `name`, `goal`, `team_name`, `process_name`, and a **required** `idempotency_key`. Because the run UUID is derived from the key via `runs.RunID(workspace, idempotency_key)`, the key cannot be optional: a missing key is rejected with `422 ValidationError` rather than replaced by a server-generated UUID (which would break the derivation). The API resolves the team and process from the registry, builds the `specs_snapshot` (ADR-027 point 6), derives the run UUID, and passes it as `RunInput.RunID` to `RunWorkflow`. A resolution failure — an unknown `team_name` or `process_name` — is also rejected with `422 ValidationError`. This is the **defense-in-depth** guard: the workflow validates that the pinned `RunID` matches the store derivation (R0-fix, PR #181).
 4. **Transition endpoint.** `POST /api/v1/runs/{id}/transitions` accepts `to` (target SDLC state), optional `reason`, and optional `actor` (audit identity `human:<uuid>` or `agent:<id>`; defaults to the authenticated principal and is recorded in the `run_status_changed` audit event). The API validates the transition against `sdlc_transitions.json` (same contract the workflow uses, ADR-027 point 2) and, if legal, signals the Temporal workflow. If illegal, returns 409 Conflict.
-5. **Kill switch — out of scope.** The kill switch is already declared in `platform-api.yaml` (contract-only). Wiring it requires the Temporal client in `apps/api` (issue #137, separate PR).
-6. **Who starts a run.** Point 5 of ADR-027 already states: `apps/api` starts `RunWorkflow`; it does not create the run row itself. The workflow owns the run lifecycle from the first status write.
+5. **Kill switch — design.** Option A: the API sends `CancelWorkflow` to
+   `RunWorkflow`. The workflow's cancellation handler
+   (`workflow.NewDisconnectedContext`) writes `runs.outcome = 'cancelled'` via
+   a new `UpdateRunOutcome` activity; the workflow remains the single writer of
+   the run row (ADR-027 §1, §3).
+   Response semantics: `202 Accepted` with `{status: "terminating", run_id}`;
+   `409 Conflict` for "run already completed, cannot kill" (including a
+   Temporal `NotFound` on a closed workflow, mirroring `CreateTransition`);
+   `503 ServiceUnavailable` when Temporal is unavailable. A repeated kill during
+   the terminating window returns `202` (the `Cancel` call is idempotent).
+   Audit: `run_killed` is written **before** the `Cancel` call and is
+   fail-closed — an audit failure returns `500` and no kill is sent. The actor
+   is the authenticated principal (`human:<uuid>`), never taken from the
+   request body; the idempotency key is `run_killed:<run_id>`.
+   Known limitations (tracked as follow-ups): `stage_runs` / `task_runs` rows
+   stay `running`; pending approvals are not expired; cancellation is
+   cooperative (a pending cancel is delivered only when the worker is up — the
+   run cannot progress without the worker anyway).
+   Delivery plan: two PRs — the worker PR first (cancellation handler +
+   `UpdateRunOutcome`), the API PR second (#137 is the umbrella issue).
+   Temporal environment: reuse `TEMPORAL_HOST` and the default namespace (as
+   in #163); no dedicated namespace.
+6. **Who starts a run.** Point 5 of ADR-027 already states: `apps/api` starts
+   `RunWorkflow`; it does not create the run row itself. The workflow owns the
+   run lifecycle from the first status write.
 7. **Read surface.** `GET /api/v1/runs/{id}` returns `RunDetail`: the base `Run` plus the pinned `specs_snapshot` (nullable, ADR-027 point 6) and `pending_gate` (nullable — the newest `approvals` row with status `pending`). `GET /api/v1/runs/{id}/stages` returns the run's `StageRun` rows, and `GET /api/v1/stages/{id}/tasks` returns a stage's `TaskRun` rows (ADR-027 point 7: `stage_runs` is 1:1 with the 15 SDLC states and may repeat a state across feedback cycles).
 8. **Transition response.** A legal transition returns `202 Accepted` with `TransitionAccepted` = `{status: "accepted", run_id, to}`. The prior state is not echoed back: the client already holds it, and the workflow is the single writer of `runs.status` (ADR-027 point 1).
 
@@ -607,6 +632,7 @@ The platform has no REST endpoint for listing runs or recording state transition
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.14 | 08.12.2026 | ADR-028 §5: kill switch design (Option A — `CancelWorkflow` + `UpdateRunOutcome`, 202/409/503, audit-before-cancel, known limitations, two-PR plan, `TEMPORAL_HOST`/default namespace); ADR-027 §3: the workflow also writes `cancelled` on kill. |
 | 1.13 | 06.12.2026 | ADR-028 revision 2: required `idempotency_key` (missing → 422), registry resolution failure → 422, read surface (`RunDetail`, `StageRun`, `TaskRun`, stage/task endpoints), transition `actor`, and `TransitionAccepted` response. |
 | 1.12 | 06.12.2026 | Added ADR-028 (runs/transitions REST API). |
 | 1.11 | 03.12.2026 | Bounded conflict retries (§2), stay_in_state semantics for rejection/deadline (§4), replay immutability for specs_snapshot (§6). |
