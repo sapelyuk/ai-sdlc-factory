@@ -1,6 +1,6 @@
 # AI-SDLC Platform Architecture: ai-sdlc-factory
 
-**Version 1.10 · 27.10.2026**
+**Version 1.13 · 2026-12-08**
 
 ## 0. How to read this document
 
@@ -422,7 +422,7 @@ Month-level budgets are not implemented in v1 (M3). The kill switch (`POST /api/
 
 ## 13. ADR
 
-Full registry — `docs/architecture/ADR.md` (ADR-001…ADR-023).
+Full registry — `docs/architecture/ADR.md` (ADR-001…ADR-028).
 
 ## 14. Delivery plan
 
@@ -530,6 +530,7 @@ Before completing a stage (see §14.1), verify:
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.13 | 2026-12-08 | §13: ADR registry range updated to ADR-028; version header aligned with this table (docs sync #187). |
 | 1.12 | 2026-11-12 | §7.1 and §11.4: documented team budgets and budget enforcement levels (step/task, run, day); kill switch status (#23). |
 | 1.11 | 2026-10-30 | Added ADR-024 (data-only migrations) and ADR-025 (pinning exceptions). |
 | 1.10 | 27.10.2026 | Added ADR-023 (Sandbox isolation boundary: docker-socket-proxy, egress allowlist, gVisor). |

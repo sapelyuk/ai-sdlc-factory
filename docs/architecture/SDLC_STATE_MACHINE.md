@@ -1,6 +1,6 @@
 # SDLC State Machine — ai-sdlc-factory
 
-**Version 1.2 · 26.11.2026**
+**Version 1.4 · 03.12.2026**
 
 ## 1. Overview
 

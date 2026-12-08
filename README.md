@@ -79,7 +79,7 @@ SLP v0 is loaded with `cd apps/api && go run ./cmd/seed`; set `SEED_WORKSPACE_ID
 | Document | Description |
 |---|---|
 | [SYSTEM_DESIGN.md](docs/architecture/SYSTEM_DESIGN.md) | Full platform architecture |
-| [ADR.md](docs/architecture/ADR.md) | 23 architecture decisions |
+| [ADR.md](docs/architecture/ADR.md) | 29 architecture decisions |
 | [ONTOLOGY_SPEC.md](docs/architecture/ONTOLOGY_SPEC.md) | Semantic layer (SLP/SLPr/AM) |
 | [SDLC_STATE_MACHINE.md](docs/architecture/SDLC_STATE_MACHINE.md) | Task states and gates |
 | [MCP_TOOLS.md](docs/architecture/MCP_TOOLS.md) | Agent tools by role |

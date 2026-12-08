@@ -1,6 +1,6 @@
 # AGENT_KICKOFF — converting documentation into GitHub Issues
 
-**Version 1.1 · 21.10.2026 · for AI agent executor**
+**Version 1.2 · 08.12.2026 · for AI agent executor**
 
 This document describes how to convert the `ai-sdlc-factory` architectural documentation into a structured plan of work in GitHub Issues.
 
@@ -20,7 +20,7 @@ Read in the specified order:
 |---|---|---|
 | 1 | `docs/README.md` | Documentation navigation |
 | 2 | `docs/architecture/SYSTEM_DESIGN.md` | Requirements (FR-*, NFR-*), principles, delivery stages (§14.1), monorepo structure (§15), file generation tactics (§16.6) |
-| 3 | `docs/architecture/ADR.md` | 18 architecture decisions (ADR-001…ADR-018) |
+| 3 | `docs/architecture/ADR.md` | 29 architecture decisions (ADR-001…ADR-028) |
 | 4 | `docs/architecture/ONTOLOGY_SPEC.md` | Semantic layer: SLP, SLPr, AM |
 | 5 | `docs/architecture/SDLC_STATE_MACHINE.md` | Task states, gates, blocking conditions |
 | 6 | `docs/architecture/MCP_TOOLS.md` | Agent tools by role |
@@ -191,5 +191,6 @@ If the subsection does not exist — **do not invent a number**. Either referenc
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.2 | 08.12.2026 | §1: ADR count and range synced to 29 / ADR-028 (docs sync #187) |
 | 1.1 | 21.10.2026 | Added §3.4 (section reference validation) and warning in issue template (#64) |
 | 1.0 | 16.10.2026 | Initial specification |
