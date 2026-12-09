@@ -71,6 +71,7 @@ type RunWorkflowSuite struct {
 	childIDs          []string
 	stageRunCalls     []workeract.CreateStageRunInput
 	stageRunIDs       map[string]string
+	outcomeCalls      []workeract.UpdateRunOutcomeInput
 }
 
 func TestRunWorkflowSuite(t *testing.T) {
@@ -124,6 +125,7 @@ func (s *RunWorkflowSuite) SetupTest() {
 	s.childIDs = nil
 	s.stageRunCalls = nil
 	s.stageRunIDs = map[string]string{}
+	s.outcomeCalls = nil
 
 	s.registerActivities()
 	s.registerChildWorkflow()
@@ -200,6 +202,15 @@ func (s *RunWorkflowSuite) registerActivities() {
 	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.GetRunInput) (workeract.GetRunOutput, error) {
 		return workeract.GetRunOutput{RunID: in.RunID.String(), Status: s.getRunStatus}, nil
 	}, activity.RegisterOptions{Name: GetRunActivityName})
+
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.UpdateRunOutcomeInput) (workeract.UpdateRunOutcomeOutput, error) {
+		s.outcomeCalls = append(s.outcomeCalls, in)
+		return workeract.UpdateRunOutcomeOutput{
+			RunID:   in.RunID.String(),
+			Outcome: in.Outcome,
+			Applied: true,
+		}, nil
+	}, activity.RegisterOptions{Name: UpdateRunOutcomeActivityName})
 
 	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.GateCheckInput) (workeract.GateCheckOutput, error) {
 		if in.GateName == "requirements_approved" && !s.gateApproved {
@@ -970,4 +981,98 @@ func (s *RunWorkflowSuite) TestRunIDFailFast_AcceptsMatchingPinnedRunID() {
 	s.Require().NotNil(result)
 	s.Equal(storeRunID.String(), result.RunID)
 	s.NotEmpty(s.updateCalls)
+}
+
+// ── Cancellation handler (ADR-028 §5, #137 Phase 2) ───────────────
+
+// TestCancelWhileRunningWritesOutcome kills the run while it is blocked waiting
+// for external evidence. The cancellation handler must record
+// runs.outcome='cancelled' through UpdateRunOutcome and must not touch the SDLC
+// status (no UpdateRunStatus is applied after the cancel).
+func (s *RunWorkflowSuite) TestCancelWhileRunningWritesOutcome() {
+	// A blocking external_evidence transition so the run parks on the signal
+	// channel and never completes on its own.
+	s.contractJSON = []byte(`{
+		"version":"1.0",
+		"states":[{"id":"build"},{"id":"release"}],
+		"transitions":[{"id":"3.12","from":"build","to":"release","initiator":"external_evidence","gate":"ci_green","condition":"ci green","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]
+	}`)
+	s.createRunOut.Status = "build"
+
+	workspace := uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001")
+	key := "cancel-running-1"
+	wantRunID := runs.RunID(workspace, key)
+
+	s.env.RegisterDelayedCallback(func() {
+		s.env.CancelWorkflow()
+	}, 1*time.Millisecond)
+
+	_, err := s.runWorkflow(RunInput{
+		WorkspaceID:    workspace,
+		IdempotencyKey: key,
+		Name:           "cancel while running",
+	})
+	s.Error(err, "a cancelled workflow completes with a cancellation error")
+	s.True(temporal.IsCanceledError(err), "the workflow must finish as canceled, got %v", err)
+
+	s.Require().Len(s.outcomeCalls, 1, "cancellation must write the outcome exactly once")
+	s.Equal(wantRunID, s.outcomeCalls[0].RunID)
+	s.Equal("cancelled", s.outcomeCalls[0].Outcome)
+	s.Empty(s.updateCalls, "the SDLC status must not change after a cancel")
+}
+
+// TestCancelDuringWaitGateWritesOutcome kills the run while it is blocked in a
+// human_approval gate. The gate selector does not watch ctx.Done(), so this
+// pins that the main-coroutine cancellation handler still records the outcome.
+func (s *RunWorkflowSuite) TestCancelDuringWaitGateWritesOutcome() {
+	s.contractJSON = []byte(`{
+		"version":"1.0",
+		"states":[{"id":"requirements_review"},{"id":"design"}],
+		"transitions":[{"id":"3.4","from":"requirements_review","to":"design","initiator":"human_approval","gate":"requirements_approved","condition":"approved","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]
+	}`)
+	s.createRunOut.Status = "requirements_review"
+	// Force the gate to open an approval and block on the decision: a pending
+	// human_approval check proceeds to create the approval request.
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.GateCheckInput) (workeract.GateCheckOutput, error) {
+		return workeract.GateCheckOutput{Approved: false, GateType: string(gates.GateTypeHumanApproval)}, nil
+	}, activity.RegisterOptions{Name: GateCheckActivityName})
+	// The approval poll never resolves, so the gate stays open.
+	s.env.RegisterActivityWithOptions(func(_ context.Context, _ workeract.ApprovalPollInput) (workeract.ApprovalPollOutput, error) {
+		return workeract.ApprovalPollOutput{Status: string(gates.ApprovalPending)}, nil
+	}, activity.RegisterOptions{Name: ApprovalPollActivityName})
+
+	workspace := uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001")
+	key := "cancel-gate-1"
+	wantRunID := runs.RunID(workspace, key)
+
+	s.env.RegisterDelayedCallback(func() {
+		s.env.CancelWorkflow()
+	}, 5*time.Millisecond)
+
+	_, err := s.runWorkflow(RunInput{
+		WorkspaceID:    workspace,
+		IdempotencyKey: key,
+		Name:           "cancel during wait gate",
+	})
+	s.Error(err)
+	s.True(temporal.IsCanceledError(err), "the workflow must finish as canceled, got %v", err)
+
+	s.Require().Len(s.outcomeCalls, 1, "cancellation during a gate must write the outcome")
+	s.Equal(wantRunID, s.outcomeCalls[0].RunID)
+	s.Equal("cancelled", s.outcomeCalls[0].Outcome)
+	s.Empty(s.updateCalls, "a cancel during the gate must not apply a transition")
+}
+
+// TestCompletedRunWritesNoOutcome pins the idempotency boundary: a run that
+// finishes normally is not canceled, so the cancellation handler never fires
+// and runs.outcome stays "running" (terminal succeeded/failed land in #190).
+func (s *RunWorkflowSuite) TestCompletedRunWritesNoOutcome() {
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:    uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey: "completed-no-outcome-1",
+		Name:           "completed writes no outcome",
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Empty(s.outcomeCalls, "a completed (not cancelled) run must not write an outcome")
 }

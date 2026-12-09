@@ -24,10 +24,15 @@ type fakeRunStore struct {
 	updateResult runs.UpdateRunStatusResult
 	updateErr    error
 
-	createCalls int
-	updateCalls int
-	lastCreate  runs.CreateRunParams
-	lastUpdate  runs.UpdateRunStatusParams
+	outcomeResult runs.UpdateRunOutcomeResult
+	outcomeErr    error
+
+	createCalls  int
+	updateCalls  int
+	outcomeCalls int
+	lastCreate   runs.CreateRunParams
+	lastUpdate   runs.UpdateRunStatusParams
+	lastOutcome  runs.UpdateRunOutcomeParams
 }
 
 func (s *fakeRunStore) CreateRun(_ context.Context, params runs.CreateRunParams) (runs.CreateRunResult, error) {
@@ -44,6 +49,12 @@ func (s *fakeRunStore) UpdateRunStatus(_ context.Context, params runs.UpdateRunS
 	s.updateCalls++
 	s.lastUpdate = params
 	return s.updateResult, s.updateErr
+}
+
+func (s *fakeRunStore) UpdateRunOutcome(_ context.Context, params runs.UpdateRunOutcomeParams) (runs.UpdateRunOutcomeResult, error) {
+	s.outcomeCalls++
+	s.lastOutcome = params
+	return s.outcomeResult, s.outcomeErr
 }
 
 type fakeStageRunStore struct {
@@ -814,4 +825,116 @@ func TestPublishRunEventActivityAllowsNilPublisher(t *testing.T) {
 	if output.EventSequence != 0 || output.EventDuplicate {
 		t.Fatalf("output = %+v", output)
 	}
+}
+
+// ── UpdateRunOutcome ──────────────────────────────────────────────
+
+func validUpdateRunOutcomeInput() UpdateRunOutcomeInput {
+	return UpdateRunOutcomeInput{
+		WorkspaceID: uuid.New(),
+		RunID:       uuid.New(),
+		Outcome:     string(runs.OutcomeCancelled),
+	}
+}
+
+func TestUpdateRunOutcomeActivityAppliesCancel(t *testing.T) {
+	input := validUpdateRunOutcomeInput()
+	store := &fakeRunStore{outcomeResult: runs.UpdateRunOutcomeResult{
+		RunID:   input.RunID,
+		Outcome: runs.OutcomeCancelled,
+		Applied: true,
+	}}
+
+	output, err := NewUpdateRunOutcomeActivity(store).Execute(context.Background(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output.RunID != input.RunID.String() || output.Outcome != "cancelled" || !output.Applied {
+		t.Fatalf("output = %+v", output)
+	}
+	if store.outcomeCalls != 1 {
+		t.Fatalf("store calls = %d, want 1", store.outcomeCalls)
+	}
+	if store.lastOutcome.RunID != input.RunID || store.lastOutcome.Outcome != runs.OutcomeCancelled {
+		t.Fatalf("params = %+v", store.lastOutcome)
+	}
+}
+
+func TestUpdateRunOutcomeActivityIdempotentOnClosedRun(t *testing.T) {
+	input := validUpdateRunOutcomeInput()
+	store := &fakeRunStore{outcomeResult: runs.UpdateRunOutcomeResult{
+		RunID:   input.RunID,
+		Outcome: runs.OutcomeSucceeded,
+		Applied: false,
+	}}
+
+	output, err := NewUpdateRunOutcomeActivity(store).Execute(context.Background(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output.Applied || output.Outcome != "succeeded" {
+		t.Fatalf("output = %+v, want Applied=false and the stored terminal outcome", output)
+	}
+}
+
+func TestUpdateRunOutcomeActivityNotFoundIsNoop(t *testing.T) {
+	input := validUpdateRunOutcomeInput()
+	store := &fakeRunStore{outcomeErr: runs.ErrNotFound}
+
+	output, err := NewUpdateRunOutcomeActivity(store).Execute(context.Background(), input)
+	if err != nil {
+		t.Fatalf("a cancel of a missing run must not fail: %v", err)
+	}
+	if output.Applied {
+		t.Fatalf("output = %+v, want Applied=false", output)
+	}
+}
+
+func TestUpdateRunOutcomeActivityRejectsUnsupportedOutcome(t *testing.T) {
+	for _, outcome := range []string{"", "running", "succeeded", "failed", "unknown"} {
+		t.Run(outcome, func(t *testing.T) {
+			input := validUpdateRunOutcomeInput()
+			input.Outcome = outcome
+			store := &fakeRunStore{outcomeErr: errors.New("must not be called")}
+
+			_, err := NewUpdateRunOutcomeActivity(store).Execute(context.Background(), input)
+			requireNonRetryable(t, err, "InvalidInput")
+			if store.outcomeCalls != 0 {
+				t.Fatalf("store calls = %d, want 0", store.outcomeCalls)
+			}
+		})
+	}
+}
+
+func TestUpdateRunOutcomeActivityRejectsMissingIDs(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*UpdateRunOutcomeInput)
+	}{
+		{name: "workspace", mutate: func(in *UpdateRunOutcomeInput) { in.WorkspaceID = uuid.Nil }},
+		{name: "run", mutate: func(in *UpdateRunOutcomeInput) { in.RunID = uuid.Nil }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			input := validUpdateRunOutcomeInput()
+			test.mutate(&input)
+			store := &fakeRunStore{outcomeErr: errors.New("must not be called")}
+
+			_, err := NewUpdateRunOutcomeActivity(store).Execute(context.Background(), input)
+			requireNonRetryable(t, err, "InvalidInput")
+			if store.outcomeCalls != 0 {
+				t.Fatalf("store calls = %d, want 0", store.outcomeCalls)
+			}
+		})
+	}
+}
+
+func TestUpdateRunOutcomeActivityMapsStoreErrors(t *testing.T) {
+	store := &fakeRunStore{outcomeErr: runs.ErrInvalidParams}
+	_, err := NewUpdateRunOutcomeActivity(store).Execute(context.Background(), validUpdateRunOutcomeInput())
+	requireNonRetryable(t, err, "InvalidInput")
+
+	store = &fakeRunStore{outcomeErr: errors.New("connection reset")}
+	_, err = NewUpdateRunOutcomeActivity(store).Execute(context.Background(), validUpdateRunOutcomeInput())
+	requireRetryable(t, err)
 }
