@@ -13,6 +13,10 @@ const (
 	// writes the audit record and JetStream event.
 	UpdateRunStatusActivityName = "UpdateRunStatus"
 
+	// UpdateRunOutcomeActivityName records the run outcome on cancellation
+	// (ADR-028 §5). Added in #137 Phase 2.
+	UpdateRunOutcomeActivityName = "UpdateRunOutcome"
+
 	// CreateStageRunActivityName creates or returns a pending stage run.
 	CreateStageRunActivityName = "CreateStageRun"
 

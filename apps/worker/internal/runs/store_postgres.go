@@ -177,6 +177,54 @@ func (s *PostgresStore) UpdateRunStatus(ctx context.Context, params UpdateRunSta
 	return out, nil
 }
 
+// UpdateRunOutcome records how a run ended. It writes only runs.outcome and
+// never touches the SDLC state column, so the last state is preserved
+// (ADR-027 point 1). The write is guarded on the outcome still being "running":
+// a terminal outcome is immutable, so a cancel of an already-closed run is a
+// silent no-op and a repeated cancel is idempotent (ADR-028 §5).
+func (s *PostgresStore) UpdateRunOutcome(ctx context.Context, params UpdateRunOutcomeParams) (UpdateRunOutcomeResult, error) {
+	if params.WorkspaceID == uuid.Nil || params.RunID == uuid.Nil {
+		return UpdateRunOutcomeResult{}, fmt.Errorf("runs: update run outcome: IDs are required: %w", ErrInvalidParams)
+	}
+	if !params.Outcome.Valid() {
+		return UpdateRunOutcomeResult{}, fmt.Errorf(
+			"runs: update run outcome: invalid outcome %q: %w", params.Outcome, ErrInvalidParams)
+	}
+
+	var out UpdateRunOutcomeResult
+	err := s.inTenant(ctx, params.WorkspaceID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE runs
+			SET outcome = $2, updated_at = now()
+			WHERE id = $1 AND outcome = $3`,
+			params.RunID, string(params.Outcome), string(OutcomeRunning))
+		if err != nil {
+			return err
+		}
+		applied := tag.RowsAffected() > 0
+
+		var current string
+		err = tx.QueryRow(ctx,
+			`SELECT outcome FROM runs WHERE id = $1`, params.RunID).Scan(&current)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		out = UpdateRunOutcomeResult{
+			RunID:   params.RunID,
+			Outcome: RunOutcome(current),
+			Applied: applied,
+		}
+		return nil
+	})
+	if err != nil {
+		return UpdateRunOutcomeResult{}, wrap("update run outcome", err)
+	}
+	return out, nil
+}
+
 // CreateStageRun inserts a pending stage run.
 func (s *PostgresStore) CreateStageRun(ctx context.Context, params CreateStageRunParams) (CreateStageRunResult, error) {
 	if err := validateCreateStageRun(params); err != nil {

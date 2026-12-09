@@ -114,8 +114,16 @@ const (
 // RunWorkflow is the single writer of runs.status (ADR-027 point 1). It loads
 // the authoritative SDLC transition table, creates or resumes a run, and loops
 // through states until a terminal state or the feedback budget is exhausted.
+//
+// The whole body runs in a child coroutine while the main coroutine selects on
+// cancellation. Temporal's Receive/Select/Future primitives do not watch
+// ctx.Done(), so a kill (CancelWorkflow) would otherwise stay pending until the
+// workflow happens to return to a cancellation-aware call. Selecting on
+// ctx.Done() here makes the kill take effect even while the run is blocked on a
+// signal, a gate selector, or an activity. On cancellation the outcome is
+// recorded through a disconnected context (ADR-028 §5).
 func RunWorkflow(ctx workflow.Context, input RunInput) (*RunResult, error) {
-	ao := workflow.ActivityOptions{
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout: 30 * time.Second,
 		RetryPolicy: &temporal.RetryPolicy{
 			InitialInterval:    time.Second,
@@ -123,26 +131,52 @@ func RunWorkflow(ctx workflow.Context, input RunInput) (*RunResult, error) {
 			MaximumInterval:    30 * time.Second,
 			MaximumAttempts:    3,
 		},
-	}
-	ctx = workflow.WithActivityOptions(ctx, ao)
+	})
 
+	// The run UUID is derived deterministically up front so the cancellation
+	// handler can target the persisted row even when the kill arrives during
+	// setup (before CreateRun returns). It is the same formula the store uses
+	// (runs.RunID, issue #163 R0).
+	runID := input.RunID
+	if runID == uuid.Nil {
+		runID = runs.RunID(input.WorkspaceID, input.IdempotencyKey)
+	}
+
+	bodyDone := workflow.NewBufferedChannel(ctx, 1)
+	workflow.Go(ctx, func(gctx workflow.Context) {
+		result, err := runWorkflowBody(gctx, input, runID)
+		bodyDone.Send(gctx, runLoopResult{result: result, err: err})
+	})
+
+	var body runLoopResult
+	sel := workflow.NewSelector(ctx)
+	sel.AddReceive(bodyDone, func(c workflow.ReceiveChannel, _ bool) {
+		c.Receive(ctx, &body)
+	})
+	sel.AddReceive(ctx.Done(), func(workflow.ReceiveChannel, bool) {})
+	sel.Select(ctx)
+
+	if isWorkflowCanceled(ctx) {
+		// The run was killed: write runs.outcome='cancelled' (never runs.status)
+		// and let the workflow complete as canceled. A missing or already-closed
+		// run is a silent no-op inside the activity (ADR-028 §5).
+		recordCancelledOutcome(ctx, input.WorkspaceID, runID)
+		return nil, workflow.ErrCanceled
+	}
+	return body.result, body.err
+}
+
+// runWorkflowBody loads the contract, creates or resumes the run, and drives the
+// state machine. It is the body wrapped by the cancellation handler in
+// RunWorkflow.
+func runWorkflowBody(ctx workflow.Context, input RunInput, runID uuid.UUID) (*RunResult, error) {
 	// ── 1. Load the SDLC transition table ──────────────────────────
 	contract, err := loadContract(ctx, input.ContractPath)
 	if err != nil {
 		return nil, err
 	}
 
-	// ── 2. Derive the run UUID (deterministic) ─────────────────────
-	// The UUID must match the store's CreateRun derivation exactly, otherwise
-	// every guarded UPDATE below would target a non-existent row (issue #163
-	// R0). runs.RunID is the single source of truth for the formula; the
-	// workflow must not duplicate it.
-	runID := input.RunID
-	if runID == uuid.Nil {
-		runID = runs.RunID(input.WorkspaceID, input.IdempotencyKey)
-	}
-
-	// ── 3. Create or resume the run ────────────────────────────────
+	// ── 2. Create or resume the run ────────────────────────────────
 	var createOut activity.CreateRunOutput
 	if err := workflow.ExecuteActivity(ctx, CreateRunActivityName,
 		activity.CreateRunInput{
@@ -170,8 +204,60 @@ func RunWorkflow(ctx workflow.Context, input RunInput) (*RunResult, error) {
 			runID, persistedID)
 	}
 
-	// ── 4. Loop state ──────────────────────────────────────────────
-	current := createOut.Status
+	// ── 3. State-machine loop ──────────────────────────────────────
+	return runStateLoop(ctx, input, runID, contract, createOut.Status)
+}
+
+// runLoopResult is the value the state-machine coroutine hands back to the main
+// workflow coroutine.
+type runLoopResult struct {
+	result *RunResult
+	err    error
+}
+
+// isWorkflowCanceled reports whether the workflow context was canceled, i.e.
+// the run was killed via CancelWorkflow (ADR-028 §5).
+func isWorkflowCanceled(ctx workflow.Context) bool {
+	err := ctx.Err()
+	return temporal.IsCanceledError(err) || errors.Is(err, workflow.ErrCanceled)
+}
+
+// recordCancelledOutcome writes runs.outcome='cancelled' after a kill. It runs
+// on a disconnected context so the UpdateRunOutcome activity is not canceled
+// together with the workflow (ADR-028 §5). The write is best-effort: it must
+// never mask the cancellation, and the activity treats a missing or
+// already-closed run as a silent no-op.
+func recordCancelledOutcome(ctx workflow.Context, workspaceID, runID uuid.UUID) {
+	dctx, cancel := workflow.NewDisconnectedContext(ctx)
+	defer cancel()
+	dctx = workflow.WithActivityOptions(dctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 30 * time.Second,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    time.Second,
+			BackoffCoefficient: 2.0,
+			MaximumInterval:    30 * time.Second,
+			MaximumAttempts:    3,
+		},
+	})
+	_ = workflow.ExecuteActivity(dctx, UpdateRunOutcomeActivityName,
+		activity.UpdateRunOutcomeInput{
+			WorkspaceID: workspaceID,
+			RunID:       runID,
+			Outcome:     string(runs.OutcomeCancelled),
+		}).Get(dctx, nil)
+}
+
+// runStateLoop drives the SDLC state machine from startStatus to a terminal
+// state or until the feedback budget is exhausted. It is the single writer of
+// runs.status (ADR-027 point 1).
+func runStateLoop(
+	ctx workflow.Context,
+	input RunInput,
+	runID uuid.UUID,
+	contract *statemachine.Contract,
+	startStatus string,
+) (*RunResult, error) {
+	current := startStatus
 	var sequence int64
 	var retries int
 	cycle := 1
