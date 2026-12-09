@@ -24,6 +24,11 @@ type RunStore interface {
 	// UpdateRunStatus performs the guarded transition and reports a
 	// *ConflictError when the row is not in From (ADR-027 point 2).
 	UpdateRunStatus(ctx context.Context, params UpdateRunStatusParams) (UpdateRunStatusResult, error)
+	// UpdateRunOutcome records how the run ended (ADR-027 point 3). It writes
+	// only runs.outcome and never touches runs.status, so the last SDLC state
+	// is preserved (ADR-027 point 1). A terminal outcome is immutable: a cancel
+	// of an already-closed run is a no-op (ADR-028 §5).
+	UpdateRunOutcome(ctx context.Context, params UpdateRunOutcomeParams) (UpdateRunOutcomeResult, error)
 }
 
 // StageRunStore persists stage runs.
@@ -77,6 +82,29 @@ type UpdateRunStatusResult struct {
 	// Applied is false when the row was already in To: the same transition
 	// was applied by an earlier (retried) activity invocation. In that case no
 	// row changed, but the transition is not a conflict.
+	Applied bool
+}
+
+// UpdateRunOutcomeParams is the input of UpdateRunOutcome. It carries no SDLC
+// state: the outcome is recorded independently of runs.status (ADR-027 point 3).
+type UpdateRunOutcomeParams struct {
+	WorkspaceID uuid.UUID
+	RunID       uuid.UUID
+	// Outcome is the terminal value to record. The store validates it against
+	// the runs_outcome_check values; the kill-switch activity restricts it to
+	// "cancelled" (#137; succeeded/failed land in #190).
+	Outcome RunOutcome
+}
+
+// UpdateRunOutcomeResult is the result of UpdateRunOutcome.
+type UpdateRunOutcomeResult struct {
+	RunID uuid.UUID
+	// Outcome is the value persisted after the call: the requested outcome when
+	// it was applied, otherwise the terminal outcome already stored.
+	Outcome RunOutcome
+	// Applied is false when the run was already closed (a terminal outcome was
+	// already stored) or already carried the requested outcome: the call is
+	// idempotent and nothing changed.
 	Applied bool
 }
 

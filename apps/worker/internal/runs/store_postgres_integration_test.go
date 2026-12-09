@@ -118,6 +118,46 @@ func TestPostgresStoreRunLifecycle(t *testing.T) {
 	assert.False(t, replay.Applied)
 	assert.Equal(t, RunStatusResearch, replay.Run.Status)
 
+	// ── UpdateRunOutcome writes outcome only, never status ────
+	// The run is currently in research (from the guarded update above).
+	cancelled, err := store.UpdateRunOutcome(ctx, UpdateRunOutcomeParams{
+		WorkspaceID: ws, RunID: first.Run.ID, Outcome: OutcomeCancelled,
+	})
+	require.NoError(t, err)
+	require.True(t, cancelled.Applied)
+	assert.Equal(t, OutcomeCancelled, cancelled.Outcome)
+
+	afterCancel, err := store.GetRun(ctx, ws, first.Run.ID)
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeCancelled, afterCancel.Outcome)
+	assert.Equal(t, RunStatusResearch, afterCancel.Status,
+		"cancel must record the outcome without changing the SDLC status")
+
+	// A repeated cancel is idempotent.
+	replayOutcome, err := store.UpdateRunOutcome(ctx, UpdateRunOutcomeParams{
+		WorkspaceID: ws, RunID: first.Run.ID, Outcome: OutcomeCancelled,
+	})
+	require.NoError(t, err)
+	assert.False(t, replayOutcome.Applied)
+	assert.Equal(t, OutcomeCancelled, replayOutcome.Outcome)
+
+	// A terminal outcome is immutable: a later cancel must not overwrite it.
+	setRunOutcome(t, ctx, pool, ws, first.Run.ID, OutcomeSucceeded)
+	closed, err := store.UpdateRunOutcome(ctx, UpdateRunOutcomeParams{
+		WorkspaceID: ws, RunID: first.Run.ID, Outcome: OutcomeCancelled,
+	})
+	require.NoError(t, err)
+	assert.False(t, closed.Applied)
+	assert.Equal(t, OutcomeSucceeded, closed.Outcome,
+		"a terminal outcome must not be overwritten by a cancel")
+
+	// A missing run is reported as not found (the activity turns it into a
+	// silent no-op).
+	_, err = store.UpdateRunOutcome(ctx, UpdateRunOutcomeParams{
+		WorkspaceID: ws, RunID: uuid.New(), Outcome: OutcomeCancelled,
+	})
+	assert.ErrorIs(t, err, ErrNotFound)
+
 	// ── Stage runs: feedback cycles may repeat a status ──────
 	stage1, err := store.CreateStageRun(ctx, CreateStageRunParams{
 		WorkspaceID: ws, RunID: first.Run.ID, IdempotencyKey: "research:1",
@@ -212,6 +252,20 @@ func seedWorkspace(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ws uui
 	_, err = tx.Exec(ctx, `SELECT set_config('app.current_workspace_id', $1, true)`, ws.String())
 	require.NoError(t, err)
 	_, err = tx.Exec(ctx, `INSERT INTO workspaces (id, name, owner_id) VALUES ($1, $2, 'human:test')`, ws, name)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit(ctx))
+}
+
+// setRunOutcome forces runs.outcome directly so a test can simulate a run that
+// already reached a terminal outcome (succeeded/failed land in #190, so there
+// is no store path that writes them yet).
+func setRunOutcome(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ws, runID uuid.UUID, outcome RunOutcome) {
+	t.Helper()
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `SELECT set_config('app.current_workspace_id', $1, true)`, ws.String())
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `UPDATE runs SET outcome = $2 WHERE id = $1`, runID, string(outcome))
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit(ctx))
 }

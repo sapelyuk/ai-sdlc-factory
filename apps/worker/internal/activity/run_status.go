@@ -237,6 +237,73 @@ func (a *UpdateRunStatusActivity) Execute(ctx context.Context, input UpdateRunSt
 	}, nil
 }
 
+// ── UpdateRunOutcome ──────────────────────────────────────────────
+
+// UpdateRunOutcomeInput records how a run ended (ADR-027 point 3, ADR-028 §5).
+// For now the only accepted outcome is "cancelled" (the kill switch); terminal
+// succeeded/failed outcomes are tracked in #190.
+type UpdateRunOutcomeInput struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	RunID       uuid.UUID `json:"run_id"`
+	Outcome     string    `json:"outcome"`
+}
+
+// UpdateRunOutcomeOutput reports the persisted outcome.
+type UpdateRunOutcomeOutput struct {
+	RunID   string `json:"run_id"`
+	Outcome string `json:"outcome"`
+	// Applied is false when the run was already closed or already carried the
+	// requested outcome: the cancel is idempotent (ADR-028 §5).
+	Applied bool `json:"applied"`
+}
+
+// UpdateRunOutcomeActivity records the run outcome without touching the SDLC
+// state (ADR-027 point 1, point 3; ADR-028 §5). The workflow remains the single
+// writer of the run row.
+type UpdateRunOutcomeActivity struct {
+	store runs.RunStore
+}
+
+// NewUpdateRunOutcomeActivity creates the activity.
+func NewUpdateRunOutcomeActivity(store runs.RunStore) *UpdateRunOutcomeActivity {
+	return &UpdateRunOutcomeActivity{store: store}
+}
+
+// Execute writes the outcome. A cancel of a missing or already-closed run is a
+// silent no-op: the kill switch is idempotent (ADR-028 §5).
+func (a *UpdateRunOutcomeActivity) Execute(ctx context.Context, input UpdateRunOutcomeInput) (UpdateRunOutcomeOutput, error) {
+	if input.WorkspaceID == uuid.Nil {
+		return UpdateRunOutcomeOutput{}, invalidInput("workspace_id is required", nil)
+	}
+	if input.RunID == uuid.Nil {
+		return UpdateRunOutcomeOutput{}, invalidInput("run_id is required", nil)
+	}
+	outcome := runs.RunOutcome(input.Outcome)
+	if outcome != runs.OutcomeCancelled {
+		return UpdateRunOutcomeOutput{}, invalidInput(
+			fmt.Sprintf("outcome %q is not allowed: only %q is accepted", input.Outcome, runs.OutcomeCancelled), nil)
+	}
+
+	result, err := a.store.UpdateRunOutcome(ctx, runs.UpdateRunOutcomeParams{
+		WorkspaceID: input.WorkspaceID,
+		RunID:       input.RunID,
+		Outcome:     outcome,
+	})
+	if err != nil {
+		if errors.Is(err, runs.ErrNotFound) {
+			// The run row is gone: there is nothing to record. Cancelling a
+			// closed run is a no-op, not a failure (ADR-028 §5).
+			return UpdateRunOutcomeOutput{RunID: input.RunID.String(), Outcome: input.Outcome}, nil
+		}
+		return UpdateRunOutcomeOutput{}, mapRunStoreError(err)
+	}
+	return UpdateRunOutcomeOutput{
+		RunID:   result.RunID.String(),
+		Outcome: string(result.Outcome),
+		Applied: result.Applied,
+	}, nil
+}
+
 // ── CreateStageRun ────────────────────────────────────────────────
 
 // CreateStageRunInput creates one stage run. IdempotencyKey is unique per

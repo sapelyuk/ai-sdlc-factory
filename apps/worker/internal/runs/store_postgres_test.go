@@ -375,6 +375,96 @@ func TestUpdateRunStatus_ExecError(t *testing.T) {
 	assert.NotErrorIs(t, err, ErrConflict)
 }
 
+// ── UpdateRunOutcome ───────────────────────────────────────
+
+func TestUpdateRunOutcome_Applied(t *testing.T) {
+	ws, id := uuid.New(), uuid.New()
+	tx := &fakeTx{execTags: []string{"UPDATE 1"}, rows: []pgx.Row{fakeRow{values: []any{"cancelled"}}}}
+	store := &PostgresStore{pool: &fakePool{tx: tx}}
+
+	res, err := store.UpdateRunOutcome(context.Background(), UpdateRunOutcomeParams{
+		WorkspaceID: ws, RunID: id, Outcome: OutcomeCancelled,
+	})
+	require.NoError(t, err)
+	assert.True(t, res.Applied)
+	assert.Equal(t, OutcomeCancelled, res.Outcome)
+	assert.True(t, tx.committed)
+
+	// The SQL writes only the outcome column; the SDLC state column is never
+	// referenced (ADR-027 point 1, ADR-028 §5).
+	require.Len(t, tx.execSQL, 1)
+	sql := tx.execSQL[0]
+	assert.Contains(t, sql, "SET outcome")
+	assert.NotContains(t, sql, "status", "the outcome write must never touch the SDLC state column")
+	assert.Contains(t, sql, "WHERE id = $1")
+}
+
+func TestUpdateRunOutcome_AlreadyClosedNotOverwritten(t *testing.T) {
+	ws, id := uuid.New(), uuid.New()
+	tx := &fakeTx{execTags: []string{"UPDATE 0"}, rows: []pgx.Row{fakeRow{values: []any{"succeeded"}}}}
+	store := &PostgresStore{pool: &fakePool{tx: tx}}
+
+	res, err := store.UpdateRunOutcome(context.Background(), UpdateRunOutcomeParams{
+		WorkspaceID: ws, RunID: id, Outcome: OutcomeCancelled,
+	})
+	require.NoError(t, err, "a cancel of an already-closed run must not fail")
+	assert.False(t, res.Applied)
+	assert.Equal(t, OutcomeSucceeded, res.Outcome, "a terminal outcome must not be overwritten")
+}
+
+func TestUpdateRunOutcome_ReplayIdempotent(t *testing.T) {
+	ws, id := uuid.New(), uuid.New()
+	tx := &fakeTx{execTags: []string{"UPDATE 0"}, rows: []pgx.Row{fakeRow{values: []any{"cancelled"}}}}
+	store := &PostgresStore{pool: &fakePool{tx: tx}}
+
+	res, err := store.UpdateRunOutcome(context.Background(), UpdateRunOutcomeParams{
+		WorkspaceID: ws, RunID: id, Outcome: OutcomeCancelled,
+	})
+	require.NoError(t, err)
+	assert.False(t, res.Applied)
+	assert.Equal(t, OutcomeCancelled, res.Outcome)
+}
+
+func TestUpdateRunOutcome_NotFound(t *testing.T) {
+	tx := &fakeTx{execTags: []string{"UPDATE 0"}, rows: []pgx.Row{fakeRow{err: pgx.ErrNoRows}}}
+	store := &PostgresStore{pool: &fakePool{tx: tx}}
+
+	_, err := store.UpdateRunOutcome(context.Background(), UpdateRunOutcomeParams{
+		WorkspaceID: uuid.New(), RunID: uuid.New(), Outcome: OutcomeCancelled,
+	})
+	assert.ErrorIs(t, err, ErrNotFound)
+}
+
+func TestUpdateRunOutcome_Invalid(t *testing.T) {
+	store := NewPostgresStore(nil)
+
+	_, err := store.UpdateRunOutcome(context.Background(), UpdateRunOutcomeParams{
+		WorkspaceID: uuid.Nil, RunID: uuid.New(), Outcome: OutcomeCancelled,
+	})
+	assert.ErrorIs(t, err, ErrInvalidParams)
+
+	_, err = store.UpdateRunOutcome(context.Background(), UpdateRunOutcomeParams{
+		WorkspaceID: uuid.New(), RunID: uuid.Nil, Outcome: OutcomeCancelled,
+	})
+	assert.ErrorIs(t, err, ErrInvalidParams)
+
+	_, err = store.UpdateRunOutcome(context.Background(), UpdateRunOutcomeParams{
+		WorkspaceID: uuid.New(), RunID: uuid.New(), Outcome: "done",
+	})
+	assert.ErrorIs(t, err, ErrInvalidParams)
+}
+
+func TestUpdateRunOutcome_ExecError(t *testing.T) {
+	tx := &fakeTx{execErr: errors.New("deadlock")}
+	store := &PostgresStore{pool: &fakePool{tx: tx}}
+
+	_, err := store.UpdateRunOutcome(context.Background(), UpdateRunOutcomeParams{
+		WorkspaceID: uuid.New(), RunID: uuid.New(), Outcome: OutcomeCancelled,
+	})
+	require.Error(t, err)
+	assert.True(t, tx.rolledBack)
+}
+
 // ── CreateStageRun ─────────────────────────────────────────
 
 func TestCreateStageRun_InsertsPendingStage(t *testing.T) {

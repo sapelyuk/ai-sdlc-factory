@@ -145,6 +145,13 @@ func main() {
 		temporalactivity.RegisterOptions{
 			Name: wf.UpdateRunStatusActivityName,
 		})
+	// UpdateRunOutcome records runs.outcome on cancellation (ADR-028 §5, #137
+	// Phase 2). It writes only the outcome column, never runs.status.
+	w.RegisterActivityWithOptions(
+		activity.NewUpdateRunOutcomeActivity(runStore).Execute,
+		temporalactivity.RegisterOptions{
+			Name: wf.UpdateRunOutcomeActivityName,
+		})
 	w.RegisterActivityWithOptions(activity.NewCreateStageRunActivity(runStore).Execute, temporalactivity.RegisterOptions{
 		Name: wf.CreateStageRunActivityName,
 	})
