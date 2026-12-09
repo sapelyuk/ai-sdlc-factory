@@ -111,6 +111,19 @@ const (
 	maxConflictRetries     = 3 // bounded re-read/reeval on StatusConflict (ADR-027 point 2)
 )
 
+// runActivityOptions is the default activity options for RunWorkflow. The
+// cancellation handler reuses the same options on its disconnected context so
+// the outcome write keeps the identical timeout and retry policy (ADR-028 §5).
+var runActivityOptions = workflow.ActivityOptions{
+	StartToCloseTimeout: 30 * time.Second,
+	RetryPolicy: &temporal.RetryPolicy{
+		InitialInterval:    time.Second,
+		BackoffCoefficient: 2.0,
+		MaximumInterval:    30 * time.Second,
+		MaximumAttempts:    3,
+	},
+}
+
 // RunWorkflow is the single writer of runs.status (ADR-027 point 1). It loads
 // the authoritative SDLC transition table, creates or resumes a run, and loops
 // through states until a terminal state or the feedback budget is exhausted.
@@ -123,15 +136,7 @@ const (
 // signal, a gate selector, or an activity. On cancellation the outcome is
 // recorded through a disconnected context (ADR-028 §5).
 func RunWorkflow(ctx workflow.Context, input RunInput) (*RunResult, error) {
-	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-		StartToCloseTimeout: 30 * time.Second,
-		RetryPolicy: &temporal.RetryPolicy{
-			InitialInterval:    time.Second,
-			BackoffCoefficient: 2.0,
-			MaximumInterval:    30 * time.Second,
-			MaximumAttempts:    3,
-		},
-	})
+	ctx = workflow.WithActivityOptions(ctx, runActivityOptions)
 
 	// The run UUID is derived deterministically up front so the cancellation
 	// handler can target the persisted row even when the kill arrives during
@@ -230,21 +235,18 @@ func isWorkflowCanceled(ctx workflow.Context) bool {
 func recordCancelledOutcome(ctx workflow.Context, workspaceID, runID uuid.UUID) {
 	dctx, cancel := workflow.NewDisconnectedContext(ctx)
 	defer cancel()
-	dctx = workflow.WithActivityOptions(dctx, workflow.ActivityOptions{
-		StartToCloseTimeout: 30 * time.Second,
-		RetryPolicy: &temporal.RetryPolicy{
-			InitialInterval:    time.Second,
-			BackoffCoefficient: 2.0,
-			MaximumInterval:    30 * time.Second,
-			MaximumAttempts:    3,
-		},
-	})
-	_ = workflow.ExecuteActivity(dctx, UpdateRunOutcomeActivityName,
+	dctx = workflow.WithActivityOptions(dctx, runActivityOptions)
+	if err := workflow.ExecuteActivity(dctx, UpdateRunOutcomeActivityName,
 		activity.UpdateRunOutcomeInput{
 			WorkspaceID: workspaceID,
 			RunID:       runID,
 			Outcome:     string(runs.OutcomeCancelled),
-		}).Get(dctx, nil)
+		}).Get(dctx, nil); err != nil {
+		// Best-effort: the write must never mask the cancellation, but a lost
+		// outcome after all retries must be visible in the logs.
+		workflow.GetLogger(ctx).Error("record cancelled outcome failed",
+			"run_id", runID, "error", err)
+	}
 }
 
 // runStateLoop drives the SDLC state machine from startStatus to a terminal
@@ -453,6 +455,9 @@ func runAgentChild(
 	childCtx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
 		WorkflowID: fmt.Sprintf("task-run-%s", taskRunID),
 	})
+	// A kill propagates to this child through the context scope (not
+	// ParentClosePolicy). The DB stage_runs/task_runs rows stay "running" — a
+	// known limitation tracked in #189.
 	return workflow.ExecuteChildWorkflow(childCtx, TaskRunWorkflow, TaskRunInput{
 		TaskRunID:       taskRunID.String(),
 		WorkspaceID:     input.WorkspaceID,
@@ -576,6 +581,9 @@ func returnToSender(
 	childCtx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
 		WorkflowID: fmt.Sprintf("task-run-%s", taskRunID),
 	})
+	// A kill propagates to this rework child through the context scope (not
+	// ParentClosePolicy). The DB stage_runs/task_runs rows stay "running" — a
+	// known limitation tracked in #189.
 	if err := workflow.ExecuteChildWorkflow(childCtx, TaskRunWorkflow, TaskRunInput{
 		TaskRunID:        taskRunID.String(),
 		WorkspaceID:      input.WorkspaceID,
