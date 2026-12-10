@@ -13,6 +13,7 @@ type fakeClient struct {
 	closed       bool
 	executeCalls int
 	signalCalls  int
+	cancelCalls  int
 }
 
 func (f *fakeClient) ExecuteWorkflow(context.Context, temporalclient.StartWorkflowOptions, interface{}, ...interface{}) (temporalclient.WorkflowRun, error) {
@@ -22,6 +23,11 @@ func (f *fakeClient) ExecuteWorkflow(context.Context, temporalclient.StartWorkfl
 
 func (f *fakeClient) SignalWorkflow(context.Context, string, string, string, interface{}) error {
 	f.signalCalls++
+	return nil
+}
+
+func (f *fakeClient) CancelWorkflow(context.Context, string, string) error {
+	f.cancelCalls++
 	return nil
 }
 

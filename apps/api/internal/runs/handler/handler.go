@@ -37,6 +37,10 @@ const TransitionSignalName = "transition_request"
 type WorkflowClient interface {
 	ExecuteWorkflow(ctx context.Context, options temporalclient.StartWorkflowOptions, workflow interface{}, args ...interface{}) (temporalclient.WorkflowRun, error)
 	SignalWorkflow(ctx context.Context, workflowID string, runID string, signalName string, arg interface{}) error
+	// CancelWorkflow requests cooperative cancellation of a workflow execution
+	// (the kill switch, ADR-028 §5). It is idempotent: a second request during
+	// the terminating window is accepted by Temporal.
+	CancelWorkflow(ctx context.Context, workflowID string, runID string) error
 }
 
 // ClientProvider returns the (lazily dialed) Temporal client.
@@ -70,6 +74,7 @@ type RunHandler struct {
 	resolver  RegistryResolver
 	contract  *statemachine.Contract
 	taskQueue string
+	auditor   sdkaudit.Auditor
 }
 
 // NewRunHandler creates the handler.
@@ -79,6 +84,7 @@ func NewRunHandler(
 	resolver RegistryResolver,
 	contract *statemachine.Contract,
 	taskQueue string,
+	auditor sdkaudit.Auditor,
 ) *RunHandler {
 	return &RunHandler{
 		repo:      repo,
@@ -86,6 +92,7 @@ func NewRunHandler(
 		resolver:  resolver,
 		contract:  contract,
 		taskQueue: taskQueue,
+		auditor:   auditor,
 	}
 }
 
@@ -327,6 +334,104 @@ func (h *RunHandler) CreateTransition(w http.ResponseWriter, r *http.Request) {
 		Status: "accepted",
 		RunID:  id,
 		To:     req.To,
+	})
+}
+
+// KillRun force-stops a run by sending CancelWorkflow to its workflow (owner or
+// admin, R3). POST /api/v1/runs/{id}/kill (ADR-028 §5).
+func (h *RunHandler) KillRun(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	// The body is optional. When present it may only carry reason; the actor is
+	// always the authenticated principal, never a body value (ADR-028 §5).
+	var req domain.KillRunRequest
+	if err := decodeOptionalBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+	if len(req.Reason) > 4096 {
+		writeError(w, http.StatusBadRequest, "reason must be at most 4096 characters")
+		return
+	}
+
+	actorID, err := identity.AuthorID(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "caller identity is required to kill a run")
+		return
+	}
+	workspaceID, err := identity.WorkspaceID(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	actor := sdkaudit.ActorPrefixHuman + actorID.String()
+
+	detail, err := h.repo.Get(r.Context(), id)
+	if err != nil {
+		writeRepositoryError(w, err)
+		return
+	}
+	// A run that already ended cannot be killed. The pre-check is a fast path;
+	// the authoritative signal is the Temporal NotFound on Cancel below, which
+	// also covers the race where the run completed between the read and the
+	// cancel (mirrors CreateTransition, ADR-028 §5).
+	if detail.Outcome != "" && detail.Outcome != string(domain.OutcomeRunning) {
+		writeError(w, http.StatusConflict, "run already completed, cannot kill")
+		return
+	}
+
+	// Audit is written BEFORE the cancel and is fail-closed: a failed audit
+	// write returns 500 and no kill is sent, so every kill has an evidence
+	// record or none happens. This DIVERGES from the approvals precedent, which
+	// audits after the decision commits (approvals repository); the kill switch
+	// follows ADR-028 §5 deliberately, because a kill without an audit trail is
+	// unacceptable for an R3 destructive action.
+	if h.auditor == nil {
+		writeError(w, http.StatusInternalServerError, "audit log is not configured")
+		return
+	}
+	event := sdkaudit.Event{
+		WorkspaceID:    workspaceID,
+		ActorID:        actor,
+		Action:         sdkaudit.ActionRunKilled,
+		IdempotencyKey: sdkaudit.ActionRunKilled + ":" + id.String(),
+		ResourceID:     id.String(),
+		Details: map[string]any{
+			"run_id":          id.String(),
+			"workflow_id":     "run-" + id.String(),
+			"reason":          req.Reason,
+			"previous_status": detail.Status,
+			"actor":           actor,
+		},
+	}
+	if err := h.auditor.Log(r.Context(), event); err != nil {
+		// Fail-closed: the run row and its status are untouched, no cancel is
+		// sent, and the caller learns the kill was rejected.
+		writeError(w, http.StatusInternalServerError, "failed to record the kill audit event")
+		return
+	}
+
+	client, err := h.workflows.Get()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "temporal is unavailable")
+		return
+	}
+	if err := client.CancelWorkflow(r.Context(), "run-"+id.String(), ""); err != nil {
+		// A NotFound means the workflow execution is already closed (completed):
+		// a client-side conflict, not a Temporal outage, so 409 (mirrors
+		// CreateTransition, ADR-028 §5).
+		if isTemporalNotFound(err) {
+			writeError(w, http.StatusConflict, "run already completed, cannot kill")
+			return
+		}
+		writeError(w, http.StatusServiceUnavailable, "failed to cancel the run workflow")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, domain.KillAccepted{
+		Status: "terminating",
+		RunID:  id,
 	})
 }
 

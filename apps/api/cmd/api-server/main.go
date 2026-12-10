@@ -97,8 +97,9 @@ func main() {
 
 	// Approval queue (FR-OPS-1): human_approval gate requests waiting for the
 	// owner decision (issue #20).
+	auditLogger := sdkaudit.NewLogger(conn)
 	approvalRepo := approvalsrepo.NewPostgresApprovalRepository(
-		conn, sdkaudit.NewLogger(conn),
+		conn, auditLogger,
 	)
 	approvalHandler := approvalshandler.NewApprovalHandler(approvalRepo)
 
@@ -121,7 +122,7 @@ func main() {
 	runRepo := runsrepo.NewPostgresRunRepository(conn)
 	runResolver := runsHandler.NewRegistryResolver(teamRepo, processRepo)
 	runAPI := runsHandler.NewRunHandler(
-		runRepo, temporalProvider, runResolver, contract, cfg.TemporalTaskQueue,
+		runRepo, temporalProvider, runResolver, contract, cfg.TemporalTaskQueue, auditLogger,
 	)
 
 	// IAM setup.

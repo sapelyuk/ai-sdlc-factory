@@ -119,3 +119,19 @@ type TransitionAccepted struct {
 	RunID  uuid.UUID `json:"run_id"`
 	To     string    `json:"to"`
 }
+
+// KillRunRequest is the optional body of POST /api/v1/runs/{id}/kill (OpenAPI
+// killRun requestBody). Only reason is accepted: the actor is always the
+// authenticated principal, so an "actor" field is rejected as an unknown
+// property (ADR-028 §5).
+type KillRunRequest struct {
+	Reason string `json:"reason"`
+}
+
+// KillAccepted is the 202 body of a kill request (OpenAPI killRun 202 schema).
+// "terminating" is the only status: the run row keeps outcome='running' until
+// the workflow cancellation handler writes 'cancelled' (ADR-028 §5).
+type KillAccepted struct {
+	Status string    `json:"status"`
+	RunID  uuid.UUID `json:"run_id"`
+}

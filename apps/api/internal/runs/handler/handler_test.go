@@ -21,6 +21,7 @@ import (
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs/domain"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs/statemachine"
+	sdkaudit "github.com/sapelyuk/ai-sdlc-factory/packages/sdk-go/audit"
 )
 
 // --- fakes ---
@@ -62,9 +63,11 @@ func (f *fakeRepo) ListTasks(context.Context, uuid.UUID) ([]*domain.TaskRun, err
 type fakeWorkflow struct {
 	executeErr error
 	signalErr  error
+	cancelErr  error
 
 	executeCalls int
 	signalCalls  int
+	cancelCalls  int
 	lastExecID   string
 	lastQueue    string
 	lastExecOpts temporalclient.StartWorkflowOptions
@@ -72,6 +75,9 @@ type fakeWorkflow struct {
 	lastSignalID string
 	lastSignal   string
 	lastArg      interface{}
+
+	lastCancelWorkflowID string
+	lastCancelRunID      string
 }
 
 func (f *fakeWorkflow) ExecuteWorkflow(_ context.Context, options temporalclient.StartWorkflowOptions, _ interface{}, args ...interface{}) (temporalclient.WorkflowRun, error) {
@@ -91,6 +97,13 @@ func (f *fakeWorkflow) SignalWorkflow(_ context.Context, workflowID, _ string, s
 	f.lastSignal = signalName
 	f.lastArg = arg
 	return f.signalErr
+}
+
+func (f *fakeWorkflow) CancelWorkflow(_ context.Context, workflowID, runID string) error {
+	f.cancelCalls++
+	f.lastCancelWorkflowID = workflowID
+	f.lastCancelRunID = runID
+	return f.cancelErr
 }
 
 type fakeProvider struct {
@@ -129,7 +142,10 @@ func loadTestContract(t *testing.T) *statemachine.Contract {
 	return c
 }
 
-func newHandler(t *testing.T, repo *fakeRepo, wf *fakeWorkflow, provider *fakeProvider, resolver *fakeResolver) (*RunHandler, *statemachine.Contract) {
+// newHandlerWithAudit builds the handler under test with a real audit logger
+// backed by the in-memory chain store, so a test can read the exact records the
+// handler appended (action, idempotency key, actor, details) without a database.
+func newHandlerWithAudit(t *testing.T, repo *fakeRepo, wf *fakeWorkflow, provider *fakeProvider, resolver *fakeResolver) (*RunHandler, *statemachine.Contract, *sdkaudit.MemoryStore) {
 	t.Helper()
 	contract := loadTestContract(t)
 	if provider == nil {
@@ -138,7 +154,15 @@ func newHandler(t *testing.T, repo *fakeRepo, wf *fakeWorkflow, provider *fakePr
 	if resolver == nil {
 		resolver = &fakeResolver{versions: ResolvedVersions{TeamVersion: "1.0.0", ProcessVersion: "1.0.0"}}
 	}
-	return NewRunHandler(repo, provider, resolver, contract, "ai-sdlc-factory"), contract
+	auditStore := &sdkaudit.MemoryStore{}
+	return NewRunHandler(repo, provider, resolver, contract, "ai-sdlc-factory",
+		sdkaudit.NewLoggerWithStore(auditStore)), contract, auditStore
+}
+
+func newHandler(t *testing.T, repo *fakeRepo, wf *fakeWorkflow, provider *fakeProvider, resolver *fakeResolver) (*RunHandler, *statemachine.Contract) {
+	t.Helper()
+	h, contract, _ := newHandlerWithAudit(t, repo, wf, provider, resolver)
+	return h, contract
 }
 
 func newTestRouter(h *RunHandler) http.Handler {
@@ -147,6 +171,7 @@ func newTestRouter(h *RunHandler) http.Handler {
 	r.Post("/api/v1/runs", h.Create)
 	r.Get("/api/v1/runs/{id}", h.Get)
 	r.Post("/api/v1/runs/{id}/transitions", h.CreateTransition)
+	r.Post("/api/v1/runs/{id}/kill", h.KillRun)
 	r.Get("/api/v1/runs/{id}/stages", h.ListStages)
 	r.Get("/api/v1/stages/{id}/tasks", h.ListTasks)
 	return r
@@ -553,7 +578,7 @@ func TestTransitionContractParity(t *testing.T) {
 			detail := &domain.RunDetail{Run: domain.Run{ID: uuid.New(), Status: tr.From, Outcome: "running"}}
 			repo := &fakeRepo{detail: detail}
 			wf := &fakeWorkflow{}
-			h := NewRunHandler(repo, &fakeProvider{client: wf}, &fakeResolver{}, contract, "q")
+			h := NewRunHandler(repo, &fakeProvider{client: wf}, &fakeResolver{}, contract, "q", sdkaudit.Nop())
 			router := newTestRouter(h)
 
 			rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/transitions",
@@ -729,5 +754,377 @@ func TestBuildSnapshot(t *testing.T) {
 	}
 	if decoded.TeamVersion != "1.2.3" || decoded.ProcessVersion != "4.5.6" || len(decoded.RoleVersions) != 1 {
 		t.Errorf("snapshot = %#v", decoded)
+	}
+}
+
+// --- KillRun ---
+
+var (
+	killTestWorkspaceID = uuid.MustParse("11111111-1111-1111-1111-111111111111")
+	killTestAuthorID    = uuid.MustParse("22222222-2222-2222-2222-222222222222")
+)
+
+// runningRun returns a non-terminal run the kill switch may target.
+func runningRun() *domain.RunDetail {
+	return &domain.RunDetail{Run: domain.Run{ID: uuid.New(), Status: "build", Outcome: "running"}}
+}
+
+// TestKillRun_202HappyPathCancelAndAudit proves the happy path: the cancel is
+// sent exactly once and a run_killed audit event is appended with the expected
+// action, idempotency key, actor and details (ADR-028 §5).
+func TestKillRun_202HappyPathCancelAndAudit(t *testing.T) {
+	detail := runningRun()
+	repo := &fakeRepo{detail: detail}
+	wf := &fakeWorkflow{}
+	h, _, auditStore := newHandlerWithAudit(t, repo, wf, nil, nil)
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/kill",
+		`{"reason":"emergency stop"}`, true)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202: %s", rec.Code, rec.Body.String())
+	}
+	if wf.cancelCalls != 1 {
+		t.Fatalf("CancelWorkflow calls = %d, want 1", wf.cancelCalls)
+	}
+	if wf.lastCancelWorkflowID != "run-"+detail.ID.String() {
+		t.Errorf("cancel workflow ID = %q, want run-%s", wf.lastCancelWorkflowID, detail.ID)
+	}
+	accepted := decode[domain.KillAccepted](t, rec)
+	if accepted.Status != "terminating" || accepted.RunID != detail.ID {
+		t.Errorf("accepted body = %#v", accepted)
+	}
+
+	records := auditStore.Records(killTestWorkspaceID)
+	if len(records) != 1 {
+		t.Fatalf("audit records = %d, want 1", len(records))
+	}
+	rec0 := records[0]
+	if rec0.Action != sdkaudit.ActionRunKilled {
+		t.Errorf("audit action = %q, want %q", rec0.Action, sdkaudit.ActionRunKilled)
+	}
+	if want := sdkaudit.ActionRunKilled + ":" + detail.ID.String(); rec0.IdempotencyKey != want {
+		t.Errorf("audit idempotency key = %q, want %q", rec0.IdempotencyKey, want)
+	}
+	if want := sdkaudit.ActorPrefixHuman + killTestAuthorID.String(); rec0.ActorID != want {
+		t.Errorf("audit actor = %q, want %q", rec0.ActorID, want)
+	}
+	details := rec0.DetailsMap()
+	if details["run_id"] != detail.ID.String() {
+		t.Errorf("details.run_id = %v, want %s", details["run_id"], detail.ID)
+	}
+	if details["workflow_id"] != "run-"+detail.ID.String() {
+		t.Errorf("details.workflow_id = %v, want run-%s", details["workflow_id"], detail.ID)
+	}
+	if details["reason"] != "emergency stop" {
+		t.Errorf("details.reason = %v, want emergency stop", details["reason"])
+	}
+	if details["previous_status"] != "build" {
+		t.Errorf("details.previous_status = %v, want build", details["previous_status"])
+	}
+	if details["actor"] != sdkaudit.ActorPrefixHuman+killTestAuthorID.String() {
+		t.Errorf("details.actor = %v, want the authenticated principal", details["actor"])
+	}
+}
+
+// TestKillRun_404RunNotFound proves an unknown run is 404 and nothing is
+// cancelled or audited.
+func TestKillRun_404RunNotFound(t *testing.T) {
+	repo := &fakeRepo{getErr: domain.ErrNotFound}
+	wf := &fakeWorkflow{}
+	h, _, auditStore := newHandlerWithAudit(t, repo, wf, nil, nil)
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+uuid.NewString()+"/kill", "", true)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404: %s", rec.Code, rec.Body.String())
+	}
+	if wf.cancelCalls != 0 {
+		t.Errorf("CancelWorkflow calls = %d, want 0", wf.cancelCalls)
+	}
+	if auditStore.Count() != 0 {
+		t.Errorf("audit records = %d, want 0", auditStore.Count())
+	}
+}
+
+// TestKillRun_409TemporalNotFound proves a Temporal NotFound (workflow already
+// closed) maps to 409, mirroring CreateTransition (ADR-028 §5).
+func TestKillRun_409TemporalNotFound(t *testing.T) {
+	detail := runningRun()
+	repo := &fakeRepo{detail: detail}
+	wf := &fakeWorkflow{cancelErr: serviceerror.NewNotFound("workflow execution already completed")}
+	h, _, _ := newHandlerWithAudit(t, repo, wf, nil, nil)
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/kill", "", true)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409: %s", rec.Code, rec.Body.String())
+	}
+	if wf.cancelCalls != 1 {
+		t.Errorf("CancelWorkflow calls = %d, want 1 (attempted, then mapped to 409)", wf.cancelCalls)
+	}
+}
+
+// TestKillRun_503TemporalUnavailable proves a Temporal outage maps to 503.
+func TestKillRun_503TemporalUnavailable(t *testing.T) {
+	detail := runningRun()
+	repo := &fakeRepo{detail: detail}
+	wf := &fakeWorkflow{cancelErr: serviceerror.NewUnavailable("connection refused")}
+	h, _, _ := newHandlerWithAudit(t, repo, wf, nil, nil)
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/kill", "", true)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestKillRun_503ProviderUnavailable proves a provider (dial) failure maps to 503.
+func TestKillRun_503ProviderUnavailable(t *testing.T) {
+	detail := runningRun()
+	repo := &fakeRepo{detail: detail}
+	provider := &fakeProvider{err: errors.New("connection refused")}
+	h, _, _ := newHandlerWithAudit(t, repo, &fakeWorkflow{}, provider, nil)
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/kill", "", true)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestKillRun_AuditFailureIsFailClosed proves the audit is fail-closed: an audit
+// error returns 500 and the cancel is NEVER sent (ADR-028 §5).
+func TestKillRun_AuditFailureIsFailClosed(t *testing.T) {
+	detail := runningRun()
+	repo := &fakeRepo{detail: detail}
+	wf := &fakeWorkflow{}
+	h, _, auditStore := newHandlerWithAudit(t, repo, wf, nil, nil)
+	auditStore.FailWith(errors.New("audit database down"))
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/kill", "", true)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500: %s", rec.Code, rec.Body.String())
+	}
+	if wf.cancelCalls != 0 {
+		t.Fatalf("CancelWorkflow calls = %d, want 0: audit must be fail-closed", wf.cancelCalls)
+	}
+}
+
+// TestKillRun_RepeatedIsIdempotent proves a second kill during the terminating
+// window returns 202 again: the run row still reads outcome='running' until the
+// workflow writes 'cancelled', and the Temporal Cancel call is idempotent
+// (ADR-028 §5).
+func TestKillRun_RepeatedIsIdempotent(t *testing.T) {
+	detail := runningRun()
+	repo := &fakeRepo{detail: detail}
+	wf := &fakeWorkflow{}
+	h, _, _ := newHandlerWithAudit(t, repo, wf, nil, nil)
+	router := newTestRouter(h)
+
+	target := "/api/v1/runs/" + detail.ID.String() + "/kill"
+	first := doRequest(router, http.MethodPost, target, "", true)
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("first kill status = %d, want 202: %s", first.Code, first.Body.String())
+	}
+	second := doRequest(router, http.MethodPost, target, "", true)
+	if second.Code != http.StatusAccepted {
+		t.Fatalf("second kill status = %d, want 202 (idempotent): %s", second.Code, second.Body.String())
+	}
+	if wf.cancelCalls != 2 {
+		t.Errorf("CancelWorkflow calls = %d, want 2 (idempotent repeat)", wf.cancelCalls)
+	}
+}
+
+// TestKillRun_409AlreadyTerminal proves a run whose stored outcome is already
+// terminal is rejected with 409 before any cancel is sent.
+func TestKillRun_409AlreadyTerminal(t *testing.T) {
+	for _, outcome := range []string{"succeeded", "failed", "cancelled"} {
+		t.Run(outcome, func(t *testing.T) {
+			detail := &domain.RunDetail{Run: domain.Run{ID: uuid.New(), Status: "done", Outcome: outcome}}
+			repo := &fakeRepo{detail: detail}
+			wf := &fakeWorkflow{}
+			h, _, auditStore := newHandlerWithAudit(t, repo, wf, nil, nil)
+			router := newTestRouter(h)
+
+			rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/kill", "", true)
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("status = %d, want 409: %s", rec.Code, rec.Body.String())
+			}
+			if wf.cancelCalls != 0 {
+				t.Errorf("CancelWorkflow calls = %d, want 0 for a terminal run", wf.cancelCalls)
+			}
+			if auditStore.Count() != 0 {
+				t.Errorf("audit records = %d, want 0 for a terminal run", auditStore.Count())
+			}
+		})
+	}
+}
+
+// TestKillRun_400ReasonTooLong proves a reason above the OpenAPI maxLength 4096
+// is rejected with 400 and nothing is cancelled.
+func TestKillRun_400ReasonTooLong(t *testing.T) {
+	detail := runningRun()
+	repo := &fakeRepo{detail: detail}
+	wf := &fakeWorkflow{}
+	h, _, _ := newHandlerWithAudit(t, repo, wf, nil, nil)
+	router := newTestRouter(h)
+
+	body := `{"reason":"` + strings.Repeat("a", 4097) + `"}`
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/kill", body, true)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	if wf.cancelCalls != 0 {
+		t.Errorf("CancelWorkflow calls = %d, want 0", wf.cancelCalls)
+	}
+}
+
+// TestKillRun_400ActorInBodyRejected proves an "actor" field is rejected: the
+// actor is always the authenticated principal, never a body value (ADR-028 §5).
+func TestKillRun_400ActorInBodyRejected(t *testing.T) {
+	detail := runningRun()
+	repo := &fakeRepo{detail: detail}
+	h, _, _ := newHandlerWithAudit(t, repo, &fakeWorkflow{}, nil, nil)
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/kill",
+		`{"reason":"x","actor":"agent:33333333-3333-3333-3333-333333333333"}`, true)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestKillRun_400InvalidBody proves a malformed JSON body is rejected with 400.
+func TestKillRun_400InvalidBody(t *testing.T) {
+	h, _, _ := newHandlerWithAudit(t, &fakeRepo{}, &fakeWorkflow{}, nil, nil)
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+uuid.NewString()+"/kill", `{`, true)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestKillRun_400InvalidID proves a non-UUID id is rejected with 400.
+func TestKillRun_400InvalidID(t *testing.T) {
+	h, _, _ := newHandlerWithAudit(t, &fakeRepo{}, &fakeWorkflow{}, nil, nil)
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/not-a-uuid/kill", "", true)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestKillRun_400MissingIdentity proves a request without caller identity is
+// rejected before any audit or cancel.
+func TestKillRun_400MissingIdentity(t *testing.T) {
+	detail := runningRun()
+	repo := &fakeRepo{detail: detail}
+	wf := &fakeWorkflow{}
+	h, _, _ := newHandlerWithAudit(t, repo, wf, nil, nil)
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/kill", "", false)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	if wf.cancelCalls != 0 {
+		t.Errorf("CancelWorkflow calls = %d, want 0", wf.cancelCalls)
+	}
+}
+
+// TestKillRun_500NilAuditor proves the handler refuses to kill when no auditor
+// is wired (fail-closed, like the approvals ErrAuditNotConfigured precedent).
+func TestKillRun_500NilAuditor(t *testing.T) {
+	detail := runningRun()
+	repo := &fakeRepo{detail: detail}
+	wf := &fakeWorkflow{}
+	contract := loadTestContract(t)
+	h := NewRunHandler(repo, &fakeProvider{client: wf}, &fakeResolver{}, contract, "q", nil)
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/kill", "", true)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500: %s", rec.Code, rec.Body.String())
+	}
+	if wf.cancelCalls != 0 {
+		t.Errorf("CancelWorkflow calls = %d, want 0 when no auditor is configured", wf.cancelCalls)
+	}
+}
+
+// cancellingWorkflow simulates RunWorkflow's cancellation handler (ADR-028 §5,
+// Phase 2 worker PR): a CancelWorkflow writes runs.outcome='cancelled' into the
+// store. It stands in for the real Temporal server in the deterministic
+// test-env integration below; the real workflow + store path is covered by the
+// worker's Temporal testsuite integration (run_cancellation_integration_test.go).
+type cancellingWorkflow struct {
+	*fakeWorkflow
+	onCancel func()
+}
+
+func (c *cancellingWorkflow) CancelWorkflow(ctx context.Context, workflowID, runID string) error {
+	err := c.fakeWorkflow.CancelWorkflow(ctx, workflowID, runID)
+	if err == nil && c.onCancel != nil {
+		c.onCancel()
+	}
+	return err
+}
+
+// TestKillRun_IntegrationCancellationFlow drives the full HTTP surface: an admin
+// kill of a running run returns 202, the cancellation handler then writes
+// outcome='cancelled', and a subsequent GET observes it. Killing an already
+// completed run returns 409 (ADR-028 §5).
+func TestKillRun_IntegrationCancellationFlow(t *testing.T) {
+	detail := runningRun()
+	repo := &fakeRepo{detail: detail}
+	wf := &cancellingWorkflow{
+		fakeWorkflow: &fakeWorkflow{},
+		onCancel: func() {
+			// The workflow, not the API, is the single writer of the run row
+			// (ADR-027 §1). The handler never touches repo.
+			detail.Outcome = string(domain.OutcomeCancelled)
+		},
+	}
+	h, _, auditStore := newHandlerWithAudit(t, repo, wf.fakeWorkflow, &fakeProvider{client: wf}, nil)
+	router := newTestRouter(h)
+
+	target := "/api/v1/runs/" + detail.ID.String()
+	killRec := doRequest(router, http.MethodPost, target+"/kill", `{"reason":"stop"}`, true)
+	if killRec.Code != http.StatusAccepted {
+		t.Fatalf("kill status = %d, want 202: %s", killRec.Code, killRec.Body.String())
+	}
+	if wf.cancelCalls != 1 {
+		t.Fatalf("CancelWorkflow calls = %d, want 1", wf.cancelCalls)
+	}
+	if auditStore.Count() != 1 {
+		t.Fatalf("audit records = %d, want 1", auditStore.Count())
+	}
+
+	// Poll GET until the cancellation handler's write is observed.
+	var observed domain.RunDetail
+	for i := 0; i < 50; i++ {
+		rec := doRequest(router, http.MethodGet, target, "", true)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET run status = %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+		observed = decode[domain.RunDetail](t, rec)
+		if observed.Outcome == string(domain.OutcomeCancelled) {
+			break
+		}
+	}
+	if observed.Outcome != string(domain.OutcomeCancelled) {
+		t.Fatalf("outcome after kill = %q, want cancelled", observed.Outcome)
+	}
+
+	// Killing the now-completed run is a 409.
+	completedRec := doRequest(router, http.MethodPost, target+"/kill", "", true)
+	if completedRec.Code != http.StatusConflict {
+		t.Fatalf("kill completed status = %d, want 409: %s", completedRec.Code, completedRec.Body.String())
+	}
+	if wf.cancelCalls != 1 {
+		t.Errorf("CancelWorkflow calls = %d, want 1 (no cancel for a completed run)", wf.cancelCalls)
 	}
 }
