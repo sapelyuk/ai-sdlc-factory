@@ -1073,11 +1073,16 @@ func (c *cancellingWorkflow) CancelWorkflow(ctx context.Context, workflowID, run
 	return err
 }
 
-// TestKillRun_IntegrationCancellationFlow drives the full HTTP surface: an admin
+// TestKillRun_FakeCancellationFlow drives the full HTTP surface: an admin
 // kill of a running run returns 202, the cancellation handler then writes
 // outcome='cancelled', and a subsequent GET observes it. Killing an already
 // completed run returns 409 (ADR-028 §5).
-func TestKillRun_IntegrationCancellationFlow(t *testing.T) {
+//
+// Fast deterministic coverage: the cancellation is simulated by the fake
+// Temporal client, not by a real server. The real-path test is
+// TestKillRun_RealTemporalIntegration (kill_real_temporal_integration_test.go,
+// build tag "integration").
+func TestKillRun_FakeCancellationFlow(t *testing.T) {
 	detail := runningRun()
 	repo := &fakeRepo{detail: detail}
 	wf := &cancellingWorkflow{

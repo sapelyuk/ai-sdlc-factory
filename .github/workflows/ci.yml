@@ -479,6 +479,48 @@ jobs:
           docker rm -f docker-socket-proxy || true
           docker network rm sandbox-net || true
 
+  # Kill switch integration test against a real Temporal server (ADR-028 §5,
+  # #137). The real KillRun handler runs in-process against a real
+  # temporalio/auto-setup (postgres12 backend, default namespace) and the real
+  # worker built from apps/worker/cmd, both containers on a testcontainers
+  # network. It is a separate job rather than part of Test (api) because the
+  # test needs Docker, pulls two images and compiles a second Go module; the
+  # `integration` build tag keeps it out of the generic job. GitHub-hosted
+  # Linux runners ship a Docker daemon, so testcontainers starts without setup;
+  # CI=true turns "Docker is unavailable" into a failure instead of a silent
+  # skip, and -count=1 stops a cached PASS from satisfying the required check.
+  kill-integration:
+    name: Kill Switch Integration (Temporal)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+          cache-dependency-path: |
+            apps/api/go.sum
+            apps/worker/go.sum
+
+      - name: Verify Docker is available
+        run: |
+          docker version
+          docker info
+
+      - name: Run kill switch integration test
+        working-directory: apps/api
+        env:
+          CI: 'true'
+        run: |
+          go test -tags=integration \
+            -run 'TestKillRun_.*Integration' \
+            -count=1 -v -timeout 12m \
+            ./internal/runs/handler/
+
   # Migration tests (issue #110). `migrations/tests` is a separate Go module
   # (testcontainers-based) and lives outside the apps/*, packages/* matrix, so
   # it never ran in CI: a migration could pass review and merge while
@@ -525,6 +567,7 @@ jobs:
       - build-web-image
       - cyrillic-check
       - sandbox-integration
+      - kill-integration
       - test-migrations
     if: always()
     steps:
