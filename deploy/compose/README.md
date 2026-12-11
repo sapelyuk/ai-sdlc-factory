@@ -69,11 +69,10 @@ docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d postgres -c "CRE
 ```
 
 Dynamic config is mounted from
-`deploy/compose/temporal/dynamicconfig/development-sql.yaml`. Image versions
-are pinned in `docker-compose.local-dev.yml`: the
-`temporalio/auto-setup:1.26.3` is used, since the planned `1.26.0` tag
-is absent from Docker Hub; `1.26.3` is an available stable patch release of the same
-minor branch. In the `local-full` profile, Temporal is not started.
+`deploy/compose/temporal/dynamicconfig/development-sql.yaml`. The
+`temporalio/auto-setup:1.26.3` image is pinned in both compose files, matching
+the kill switch integration test and its CI job. In the `local-full` profile,
+Temporal is not started.
 
 After `make up-local`, create the `ai-sdlc-factory` namespace:
 
