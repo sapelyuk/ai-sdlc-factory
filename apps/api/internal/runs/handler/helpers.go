@@ -47,6 +47,38 @@ func decodeBody(r *http.Request, target any) error {
 	return nil
 }
 
+// decodeOptionalBody behaves like decodeBody but tolerates an absent or empty
+// body: the kill request body is optional (OpenAPI killRun requestBody
+// required: false). Unknown fields are still rejected.
+func decodeOptionalBody(r *http.Request, target any) error {
+	if r == nil || r.Body == nil {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > maxRequestBytes {
+		return errRequestTooLarge
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("request body must contain a single JSON value")
+		}
+		return err
+	}
+	return nil
+}
+
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

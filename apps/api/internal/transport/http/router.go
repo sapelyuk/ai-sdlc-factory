@@ -134,6 +134,7 @@ func NewRouter(
 				r.Post("/", wrapRBAC("operator", runsHandler.Create))
 				r.Get("/{id}", wrapRBAC("viewer", runsHandler.Get))
 				r.Post("/{id}/transitions", wrapRBAC("operator", runsHandler.CreateTransition))
+				r.Post("/{id}/kill", wrapRBAC("admin", runsHandler.KillRun))
 				r.Get("/{id}/stages", wrapRBAC("viewer", runsHandler.ListStages))
 			})
 			r.Route("/api/v1/stages/{id}/tasks", func(r chi.Router) {
