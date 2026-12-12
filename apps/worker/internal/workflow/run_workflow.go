@@ -112,8 +112,8 @@ const (
 )
 
 // runActivityOptions is the default activity options for RunWorkflow. The
-// cancellation handler reuses the same options on its disconnected context so
-// the outcome write keeps the identical timeout and retry policy (ADR-028 §5).
+// outcome writer reuses the same options on its disconnected context so every
+// outcome write keeps the identical timeout and retry policy (ADR-028 §5).
 var runActivityOptions = workflow.ActivityOptions{
 	StartToCloseTimeout: 30 * time.Second,
 	RetryPolicy: &temporal.RetryPolicy{
@@ -135,6 +135,10 @@ var runActivityOptions = workflow.ActivityOptions{
 // ctx.Done() here makes the kill take effect even while the run is blocked on a
 // signal, a gate selector, or an activity. On cancellation the outcome is
 // recorded through a disconnected context (ADR-028 §5).
+//
+// The terminal outcome of the run is written here as well (ADR-027 point 3):
+// 'succeeded' when the body completes, 'failed' when it returns an error,
+// 'cancelled' when the run is killed. The write never touches runs.status.
 func RunWorkflow(ctx workflow.Context, input RunInput) (*RunResult, error) {
 	ctx = workflow.WithActivityOptions(ctx, runActivityOptions)
 
@@ -165,9 +169,20 @@ func RunWorkflow(ctx workflow.Context, input RunInput) (*RunResult, error) {
 		// The run was killed: write runs.outcome='cancelled' (never runs.status)
 		// and let the workflow complete as canceled. A missing or already-closed
 		// run is a silent no-op inside the activity (ADR-028 §5).
-		recordCancelledOutcome(ctx, input.WorkspaceID, runID)
+		recordOutcome(ctx, input.WorkspaceID, runID, runs.OutcomeCancelled)
 		return nil, workflow.ErrCanceled
 	}
+
+	// Terminal outcome (ADR-027 point 3). The write is awaited before
+	// RunWorkflow returns, so the outcome is persisted while the execution is
+	// still open in the Temporal history: the kill endpoint pre-check
+	// (outcome != 'running' → 409, ADR-028 §5) cannot observe a stale
+	// 'running' after the run has ended.
+	outcome := runs.OutcomeSucceeded
+	if body.err != nil {
+		outcome = runs.OutcomeFailed
+	}
+	recordOutcome(ctx, input.WorkspaceID, runID, outcome)
 	return body.result, body.err
 }
 
@@ -227,25 +242,46 @@ func isWorkflowCanceled(ctx workflow.Context) bool {
 	return temporal.IsCanceledError(err) || errors.Is(err, workflow.ErrCanceled)
 }
 
-// recordCancelledOutcome writes runs.outcome='cancelled' after a kill. It runs
-// on a disconnected context so the UpdateRunOutcome activity is not canceled
-// together with the workflow (ADR-028 §5). The write is best-effort: it must
-// never mask the cancellation, and the activity treats a missing or
-// already-closed run as a silent no-op.
-func recordCancelledOutcome(ctx workflow.Context, workspaceID, runID uuid.UUID) {
+// recordOutcome writes the terminal runs.outcome of a run: 'cancelled' after a
+// kill (ADR-028 §5), 'succeeded' on normal completion, 'failed' when the body
+// returned an error (ADR-027 point 3). It is the only outcome writer and it
+// always goes through the guarded UpdateRunOutcome activity, so:
+//   - runs.status is never touched (ADR-027 point 1);
+//   - the first terminal outcome wins: the store guard is
+//     WHERE outcome = 'running', so a losing writer affects 0 rows and the
+//     activity reports Applied == false with the stored value;
+//   - a missing or already-closed run is a silent no-op.
+//
+// The write runs on a disconnected context on every path. On the cancellation
+// path that is required so the activity is not canceled together with the
+// workflow (ADR-028 §5); on the completion paths it keeps the write alive when
+// a kill arrives while it is in flight — a plain awaited activity would be
+// canceled and leave the row at outcome='running' on a closed execution.
+//
+// The write is best-effort: it must never mask the run result it reports.
+func recordOutcome(ctx workflow.Context, workspaceID, runID uuid.UUID, outcome runs.RunOutcome) {
 	dctx, cancel := workflow.NewDisconnectedContext(ctx)
 	defer cancel()
 	dctx = workflow.WithActivityOptions(dctx, runActivityOptions)
+	var out activity.UpdateRunOutcomeOutput
 	if err := workflow.ExecuteActivity(dctx, UpdateRunOutcomeActivityName,
 		activity.UpdateRunOutcomeInput{
 			WorkspaceID: workspaceID,
 			RunID:       runID,
-			Outcome:     string(runs.OutcomeCancelled),
-		}).Get(dctx, nil); err != nil {
-		// Best-effort: the write must never mask the cancellation, but a lost
+			Outcome:     string(outcome),
+		}).Get(dctx, &out); err != nil {
+		// Best-effort: the write must never mask the run result, but a lost
 		// outcome after all retries must be visible in the logs.
-		workflow.GetLogger(ctx).Error("record cancelled outcome failed",
-			"run_id", runID, "error", err)
+		workflow.GetLogger(ctx).Error("record run outcome failed",
+			"run_id", runID, "outcome", string(outcome), "error", err)
+		return
+	}
+	if !out.Applied {
+		// The guard rejected the write: the run is already closed (or absent).
+		// First writer wins — log it and move on, never retry and never
+		// overwrite the stored outcome.
+		workflow.GetLogger(ctx).Info("run outcome not applied",
+			"run_id", runID, "requested", string(outcome), "stored", out.Outcome)
 	}
 }
 

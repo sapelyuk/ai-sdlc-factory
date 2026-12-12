@@ -510,6 +510,18 @@ that does not match the executed transition.
    an additive migration in Stage 2 of #169. The workflow also writes
    `cancelled` when a run is killed via the kill endpoint (CancelWorkflow,
    ADR-028 §5).
+   `RunWorkflow` writes the terminal outcome on every exit path: `succeeded`
+   when the run body completes normally and `failed` when it returns an error
+   (issue #190). Every write goes through the same `UpdateRunOutcome` activity
+   and the same guard, `WHERE id = $1 AND outcome = 'running'`, so the first
+   terminal outcome wins and a later writer affects zero rows — it must then
+   log the rejection and not retry, because a terminal outcome is immutable.
+   The write never touches `runs.status` and is awaited before `RunWorkflow`
+   returns, while the execution is still open, so the kill endpoint's
+   `outcome != 'running'` pre-check cannot observe a stale `running` for a run
+   that has already ended. Exhausting the activity retries is logged and never
+   changes the returned run result: the outcome write is best-effort and must
+   not mask the outcome of the run itself.
 4. **Transition history comes from the audit log.** Every accepted transition
    writes an `audit_log` row with action `run_status_changed` and details
    `{run_id, stage_run_id, from, to, actor, gate, reason}`, aligned with the
@@ -632,6 +644,7 @@ The platform has no REST endpoint for listing runs or recording state transition
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.15 | 12.12.2026 | ADR-027 §3: `RunWorkflow` writes the terminal outcome on every exit path — `succeeded` on normal completion, `failed` on failure completion (issue #190), through the same `UpdateRunOutcome` activity and `WHERE outcome = 'running'` guard, awaited before the workflow returns; synced SDLC_STATE_MACHINE.md §10. |
 | 1.14 | 08.12.2026 | ADR-028 §5: kill switch design (Option A — `CancelWorkflow` + `UpdateRunOutcome`, 202/409/503, audit-before-cancel, known limitations, two-PR plan, `TEMPORAL_HOST`/default namespace); ADR-027 §3: the workflow also writes `cancelled` on kill. |
 | 1.13 | 06.12.2026 | ADR-028 revision 2: required `idempotency_key` (missing → 422), registry resolution failure → 422, read surface (`RunDetail`, `StageRun`, `TaskRun`, stage/task endpoints), transition `actor`, and `TransitionAccepted` response. |
 | 1.12 | 06.12.2026 | Added ADR-028 (runs/transitions REST API). |

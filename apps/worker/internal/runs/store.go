@@ -91,8 +91,8 @@ type UpdateRunOutcomeParams struct {
 	WorkspaceID uuid.UUID
 	RunID       uuid.UUID
 	// Outcome is the terminal value to record. The store validates it against
-	// the runs_outcome_check values; the kill-switch activity restricts it to
-	// "cancelled" (#137; succeeded/failed land in #190).
+	// the runs_outcome_check values; the activity restricts it to the terminal
+	// set {succeeded, failed, cancelled} (#137, #190).
 	Outcome RunOutcome
 }
 
