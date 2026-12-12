@@ -3,17 +3,20 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/suite"
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
@@ -58,12 +61,20 @@ type RunWorkflowSuite struct {
 	env               *testsuite.TestWorkflowEnvironment
 	auditEvents       *mockAuditActivity
 	contractJSON      []byte
+	contractErr       error
 	createRunOut      workeract.CreateRunOutput
 	createRunIn       workeract.CreateRunInput
+	createRunErr      error
 	updateCalls       []workeract.UpdateRunStatusInput
 	updateErrOnFirst  bool
 	updateErrCount    int
 	updateConflictAll bool
+	updateHardErr     error
+	getRunErr         error
+	createStageErr    error
+	childErr          error
+	childErrFrom      int
+	gateErr           error
 	getRunStatus      string
 	gateApproved      bool
 	gateReason        string
@@ -72,7 +83,55 @@ type RunWorkflowSuite struct {
 	stageRunCalls     []workeract.CreateStageRunInput
 	stageRunIDs       map[string]string
 	outcomeCalls      []workeract.UpdateRunOutcomeInput
+	// Outcome write control (#190): outcomeApplied models the store guard
+	// (false = the run is already closed, Applied == false), outcomeStored is
+	// the terminal outcome the guard reports back, and the two failure knobs
+	// inject transient database errors so the activity retry policy is
+	// exercised.
+	outcomeApplied    bool
+	outcomeStored     string
+	outcomeFailFirst  int
+	outcomeAlwaysFail bool
+	outcomeAttempts   int
+	logs              *capturingLogger
 }
+
+// capturingLogger records the workflow log records so a test can assert that a
+// guard rejection is logged instead of failing the run.
+type capturingLogger struct {
+	mu      sync.Mutex
+	records []logRecord
+}
+
+type logRecord struct {
+	level string
+	msg   string
+}
+
+func (l *capturingLogger) add(level, msg string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.records = append(l.records, logRecord{level: level, msg: msg})
+}
+
+func (l *capturingLogger) Debug(msg string, _ ...any) { l.add("debug", msg) }
+func (l *capturingLogger) Info(msg string, _ ...any)  { l.add("info", msg) }
+func (l *capturingLogger) Warn(msg string, _ ...any)  { l.add("warn", msg) }
+func (l *capturingLogger) Error(msg string, _ ...any) { l.add("error", msg) }
+
+// has reports whether a record with the given level and message was logged.
+func (l *capturingLogger) has(level, msg string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, r := range l.records {
+		if r.level == level && r.msg == msg {
+			return true
+		}
+	}
+	return false
+}
+
+var _ log.Logger = (*capturingLogger)(nil)
 
 func TestRunWorkflowSuite(t *testing.T) {
 	suite.Run(t, new(RunWorkflowSuite))
@@ -106,26 +165,41 @@ func TestAgentStatesInvariant(t *testing.T) {
 }
 
 func (s *RunWorkflowSuite) SetupTest() {
+	s.logs = &capturingLogger{}
+	s.SetLogger(s.logs)
 	s.env = s.NewTestWorkflowEnvironment()
 	s.auditEvents = &mockAuditActivity{}
 	s.contractJSON = []byte(minimalContract)
+	s.contractErr = nil
+	s.updateCalls = nil
 	// The CreateRun mock derives RunID with runs.RunID (the store formula) so
 	// it matches the workflow's fallback; a test that needs a specific id sets
 	// createRunOut.RunID explicitly.
 	s.createRunOut = workeract.CreateRunOutput{
 		Status: "idea",
 	}
+	s.createRunErr = nil
 	s.getRunStatus = "design"
 	s.gateApproved = true
-	s.updateCalls = nil
 	s.updateErrOnFirst = false
 	s.updateErrCount = 0
 	s.updateConflictAll = false
+	s.updateHardErr = nil
+	s.getRunErr = nil
+	s.createStageErr = nil
+	s.childErr = nil
+	s.childErrFrom = 0
+	s.gateErr = nil
 	s.childInputs = nil
 	s.childIDs = nil
 	s.stageRunCalls = nil
 	s.stageRunIDs = map[string]string{}
 	s.outcomeCalls = nil
+	s.outcomeApplied = true
+	s.outcomeStored = ""
+	s.outcomeFailFirst = 0
+	s.outcomeAlwaysFail = false
+	s.outcomeAttempts = 0
 
 	s.registerActivities()
 	s.registerChildWorkflow()
@@ -134,6 +208,12 @@ func (s *RunWorkflowSuite) SetupTest() {
 
 func (s *RunWorkflowSuite) registerChildWorkflow() {
 	s.env.RegisterWorkflowWithOptions(func(ctx workflow.Context, in TaskRunInput) (*TaskRunResult, error) {
+		// childErrFrom is the 1-based child call at which the child starts
+		// failing (0 disables the failure), so a test can fail the rework child
+		// while the per-state children succeed.
+		if s.childErr != nil && s.childErrFrom > 0 && len(s.childInputs)+1 >= s.childErrFrom {
+			return nil, s.childErr
+		}
 		s.childInputs = append(s.childInputs, in)
 		s.childIDs = append(s.childIDs, workflow.GetInfo(ctx).WorkflowExecution.ID)
 		return &TaskRunResult{
@@ -153,10 +233,16 @@ func (s *RunWorkflowSuite) registerActivities() {
 		Name: AuditRecordActivityName,
 	})
 	s.env.RegisterActivityWithOptions(func(_ context.Context, _ workeract.LoadSDLCContractInput) (workeract.LoadSDLCContractOutput, error) {
+		if s.contractErr != nil {
+			return workeract.LoadSDLCContractOutput{}, s.contractErr
+		}
 		return workeract.LoadSDLCContractOutput{ContractJSON: s.contractJSON}, nil
 	}, activity.RegisterOptions{Name: LoadSDLCContractActivityName})
 
 	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.CreateRunInput) (workeract.CreateRunOutput, error) {
+		if s.createRunErr != nil {
+			return workeract.CreateRunOutput{}, s.createRunErr
+		}
 		s.createRunIn = in
 		out := s.createRunOut
 		if out.RunID == "" {
@@ -170,6 +256,9 @@ func (s *RunWorkflowSuite) registerActivities() {
 	}, activity.RegisterOptions{Name: CreateRunActivityName})
 
 	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.CreateStageRunInput) (workeract.CreateStageRunOutput, error) {
+		if s.createStageErr != nil {
+			return workeract.CreateStageRunOutput{}, s.createStageErr
+		}
 		s.stageRunCalls = append(s.stageRunCalls, in)
 		key := fmt.Sprintf("stagerun:%s", in.IdempotencyKey)
 		id := uuid.NewSHA1(uuid.NameSpaceURL, []byte(key)).String()
@@ -182,6 +271,9 @@ func (s *RunWorkflowSuite) registerActivities() {
 	}, activity.RegisterOptions{Name: CreateStageRunActivityName})
 
 	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.UpdateRunStatusInput) (workeract.UpdateRunStatusOutput, error) {
+		if s.updateHardErr != nil {
+			return workeract.UpdateRunStatusOutput{}, s.updateHardErr
+		}
 		s.updateCalls = append(s.updateCalls, in)
 		s.updateErrCount++
 		if s.updateConflictAll {
@@ -200,19 +292,34 @@ func (s *RunWorkflowSuite) registerActivities() {
 	}, activity.RegisterOptions{Name: UpdateRunStatusActivityName})
 
 	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.GetRunInput) (workeract.GetRunOutput, error) {
+		if s.getRunErr != nil {
+			return workeract.GetRunOutput{}, s.getRunErr
+		}
 		return workeract.GetRunOutput{RunID: in.RunID.String(), Status: s.getRunStatus}, nil
 	}, activity.RegisterOptions{Name: GetRunActivityName})
 
 	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.UpdateRunOutcomeInput) (workeract.UpdateRunOutcomeOutput, error) {
 		s.outcomeCalls = append(s.outcomeCalls, in)
+		s.outcomeAttempts++
+		if s.outcomeAlwaysFail || s.outcomeAttempts <= s.outcomeFailFirst {
+			// A transient database error: retryable by the activity policy.
+			return workeract.UpdateRunOutcomeOutput{}, errors.New("connection reset")
+		}
+		stored := s.outcomeStored
+		if stored == "" {
+			stored = in.Outcome
+		}
 		return workeract.UpdateRunOutcomeOutput{
 			RunID:   in.RunID.String(),
-			Outcome: in.Outcome,
-			Applied: true,
+			Outcome: stored,
+			Applied: s.outcomeApplied,
 		}, nil
 	}, activity.RegisterOptions{Name: UpdateRunOutcomeActivityName})
 
 	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.GateCheckInput) (workeract.GateCheckOutput, error) {
+		if s.gateErr != nil {
+			return workeract.GateCheckOutput{}, s.gateErr
+		}
 		if in.GateName == "requirements_approved" && !s.gateApproved {
 			return workeract.GateCheckOutput{
 				Approved: false,
@@ -513,6 +620,10 @@ func (s *RunWorkflowSuite) TestAC3_FeedbackLoop() {
 	// is that UUIDv5.
 	wantRunID := runs.RunID(uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"), "ac3-feedback-1").String()
 	s.Equal(wantRunID, result.RunID, "the run must keep its identity across the feedback cycle")
+
+	// The feedback budget is not a failure: the run ends normally and records
+	// the terminal outcome 'succeeded' (#190).
+	s.expectTerminalOutcome("ac3-feedback-1", runs.OutcomeSucceeded)
 	for _, c := range s.updateCalls {
 		s.Equal(wantRunID, c.RunID.String(),
 			"every transition of the feedback cycle must target the same run_id")
@@ -828,6 +939,9 @@ func (s *RunWorkflowSuite) TestConflictRetriesExhausted() {
 	// Bounded: maxConflictRetries re-reads plus the conflicting attempts.
 	s.Equal(maxConflictRetries+1, s.updateErrCount,
 		"the workflow must stop after exactly maxConflictRetries re-reads")
+	// A run that fails on the bounded re-read loop records the terminal
+	// outcome 'failed' (#190).
+	s.expectTerminalOutcome("conflict-exhaust-1", runs.OutcomeFailed)
 }
 
 func (s *RunWorkflowSuite) TestSnapshotPinning() {
@@ -961,6 +1075,12 @@ func (s *RunWorkflowSuite) TestRunIDFailFast_PinnedRunIDMismatch() {
 	// Fail-fast happens before the state loop: no transition is attempted.
 	s.Empty(s.updateCalls, "no transition may be attempted when the run_id disagrees")
 	s.Empty(s.stageRunCalls, "no stage run may be created when the run_id disagrees")
+	// The fail-fast is a failure of the run: the terminal outcome is 'failed'
+	// and it targets the id the workflow was told to use, so the store guard
+	// rejects the write against a row that does not exist (#190).
+	s.Require().Len(s.outcomeCalls, 1, "the run must write its terminal outcome exactly once")
+	s.Equal(pinned, s.outcomeCalls[0].RunID)
+	s.Equal(string(runs.OutcomeFailed), s.outcomeCalls[0].Outcome)
 }
 
 // TestRunIDFailFast_AcceptsMatchingPinnedRunID is the positive companion: when
@@ -1063,16 +1183,332 @@ func (s *RunWorkflowSuite) TestCancelDuringWaitGateWritesOutcome() {
 	s.Empty(s.updateCalls, "a cancel during the gate must not apply a transition")
 }
 
-// TestCompletedRunWritesNoOutcome pins the idempotency boundary: a run that
-// finishes normally is not canceled, so the cancellation handler never fires
-// and runs.outcome stays "running" (terminal succeeded/failed land in #190).
-func (s *RunWorkflowSuite) TestCompletedRunWritesNoOutcome() {
+// ── Terminal outcome (ADR-027 point 3, #190) ──────────────────────
+
+// outcomeWorkspace is the tenant used by the terminal-outcome tests.
+var outcomeWorkspace = uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001")
+
+// expectTerminalOutcome asserts the #190 contract for one run: the outcome was
+// written exactly once, for the store-derived run id, with the expected value.
+// UpdateRunOutcomeInput carries no status field, so the write cannot touch the
+// SDLC state (ADR-027 point 1); the store guard is asserted in the runs package
+// and in the DB integration tests.
+func (s *RunWorkflowSuite) expectTerminalOutcome(key string, want runs.RunOutcome) {
+	s.Require().Len(s.outcomeCalls, 1, "the run must write its terminal outcome exactly once")
+	s.Equal(runs.RunID(outcomeWorkspace, key), s.outcomeCalls[0].RunID)
+	s.Equal(string(want), s.outcomeCalls[0].Outcome)
+}
+
+// expectFailedRun asserts that the run failed and recorded outcome='failed'.
+func (s *RunWorkflowSuite) expectFailedRun(err error, key string) {
+	s.Error(err, "the failure path must return an error")
+	s.expectTerminalOutcome(key, runs.OutcomeFailed)
+}
+
+// TestCompletedRunWritesSucceededOutcome pins the #190 happy path: a run that
+// completes normally writes runs.outcome='succeeded' exactly once, after the
+// last transition and without rewriting runs.status.
+func (s *RunWorkflowSuite) TestCompletedRunWritesSucceededOutcome() {
+	key := "completed-succeeded-1"
 	result, err := s.runWorkflow(RunInput{
-		WorkspaceID:    uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
-		IdempotencyKey: "completed-no-outcome-1",
-		Name:           "completed writes no outcome",
+		WorkspaceID:    outcomeWorkspace,
+		IdempotencyKey: key,
+		Name:           "completed writes succeeded outcome",
 	})
 	s.NoError(err)
 	s.Require().NotNil(result)
-	s.Empty(s.outcomeCalls, "a completed (not cancelled) run must not write an outcome")
+	s.Equal("design", result.Status)
+
+	s.expectTerminalOutcome(key, runs.OutcomeSucceeded)
+	// The outcome write is not a transition: the transition count is untouched.
+	s.Len(s.updateCalls, 4)
+}
+
+// TestContractLoadFailureWritesFailedOutcome covers the first failure entry
+// point: the SDLC contract cannot be loaded, so the body fails before CreateRun.
+func (s *RunWorkflowSuite) TestContractLoadFailureWritesFailedOutcome() {
+	key := "fail-contract-1"
+	s.contractErr = errors.New("contract unavailable")
+
+	_, err := s.runWorkflow(RunInput{
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "contract failure",
+	})
+	s.expectFailedRun(err, key)
+	s.Empty(s.updateCalls)
+}
+
+// TestCreateRunFailureWritesFailedOutcome covers the CreateRun activity failure
+// (retries exhausted): the run is attributed to the store-derived id and ends as
+// failed.
+func (s *RunWorkflowSuite) TestCreateRunFailureWritesFailedOutcome() {
+	key := "fail-create-1"
+	s.createRunErr = errors.New("database unavailable")
+
+	_, err := s.runWorkflow(RunInput{
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "create failure",
+	})
+	s.expectFailedRun(err, key)
+	s.Empty(s.stageRunCalls)
+}
+
+// TestCreateStageRunFailureWritesFailedOutcome covers the StageRun creation
+// failure inside the state loop.
+func (s *RunWorkflowSuite) TestCreateStageRunFailureWritesFailedOutcome() {
+	key := "fail-stage-run-1"
+	s.createStageErr = errors.New("database unavailable")
+
+	_, err := s.runWorkflow(RunInput{
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "stage run failure",
+	})
+	s.expectFailedRun(err, key)
+	s.Empty(s.updateCalls)
+}
+
+// TestAgentChildFailureWritesFailedOutcome covers an agent child workflow
+// failure (activity failures inside the child after its retries are exhausted).
+func (s *RunWorkflowSuite) TestAgentChildFailureWritesFailedOutcome() {
+	key := "fail-agent-child-1"
+	s.childErr = errors.New("agent step failed")
+	s.childErrFrom = 1
+
+	_, err := s.runWorkflow(RunInput{
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "agent child failure",
+	})
+	s.expectFailedRun(err, key)
+	s.Contains(err.Error(), "run: agent idea")
+}
+
+// TestBudgetAbortWritesFailedOutcome covers the budget abort delivered by the
+// child workflow (PR #138): the run budget stop surfaces as a child error and is
+// a failure of the run. The steps and day-budget variants share this exact code
+// path (the child returns the abort error; RunWorkflow has no budget logic).
+func (s *RunWorkflowSuite) TestBudgetAbortWritesFailedOutcome() {
+	key := "fail-budget-1"
+	s.childErr = errors.New("workflow: budget exceeded at step 3: max_cost_usd")
+	s.childErrFrom = 1
+
+	_, err := s.runWorkflow(RunInput{
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "budget abort",
+	})
+	s.expectFailedRun(err, key)
+	s.Contains(err.Error(), "budget exceeded")
+}
+
+// TestGateFailureWritesFailedOutcome covers a gate activity failure (retries
+// exhausted inside WaitGate). A rejected gate is not a failure — it returns to
+// sender — but an infrastructure failure is.
+func (s *RunWorkflowSuite) TestGateFailureWritesFailedOutcome() {
+	key := "fail-gate-1"
+	s.gateErr = errors.New("gate check unavailable")
+
+	_, err := s.runWorkflow(RunInput{
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "gate failure",
+	})
+	s.expectFailedRun(err, key)
+	s.Contains(err.Error(), "run: gate requirements_approved")
+}
+
+// TestReworkChildFailureWritesFailedOutcome covers the return-to-sender path: a
+// gate rejection starts a rework child, and a failing rework child fails the run.
+func (s *RunWorkflowSuite) TestReworkChildFailureWritesFailedOutcome() {
+	key := "fail-rework-child-1"
+	s.gateApproved = false
+	s.gateReason = "needs rework"
+	// Children: idea, research, requirements (agent states) then the rework
+	// child of the rejected requirements_review gate.
+	s.childErr = errors.New("rework child failed")
+	s.childErrFrom = 4
+
+	_, err := s.runWorkflow(RunInput{
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "rework child failure",
+	})
+	s.expectFailedRun(err, key)
+	s.Contains(err.Error(), "return to sender")
+}
+
+// TestTransitionFailureWritesFailedOutcome covers an UpdateRunStatus activity
+// failure that is not a status conflict.
+func (s *RunWorkflowSuite) TestTransitionFailureWritesFailedOutcome() {
+	key := "fail-transition-1"
+	s.updateHardErr = errors.New("database unavailable")
+
+	_, err := s.runWorkflow(RunInput{
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "transition failure",
+	})
+	s.expectFailedRun(err, key)
+	s.Contains(err.Error(), "run: apply idea->research")
+}
+
+// TestConflictRereadFailureWritesFailedOutcome covers a GetRun failure while
+// resolving a status conflict (ADR-027 point 2).
+func (s *RunWorkflowSuite) TestConflictRereadFailureWritesFailedOutcome() {
+	key := "fail-conflict-reread-1"
+	s.updateErrOnFirst = true
+	s.getRunErr = errors.New("database unavailable")
+
+	_, err := s.runWorkflow(RunInput{
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "conflict re-read failure",
+	})
+	s.expectFailedRun(err, key)
+	s.Contains(err.Error(), "run: conflict re-read")
+}
+
+// TestFeedbackDeadlineWritesSucceededOutcome pins the non-error exit of the
+// scheduled wait: the run stops waiting for a feedback trigger, stays in the
+// scheduled state (SDLC_STATE_MACHINE.md §7) and completes normally.
+//
+// Assumption (owner question in the PR): a run that stops waiting is a normal
+// completion, not a failure, so the outcome is 'succeeded'. If the owner decides
+// otherwise this is a one-line change in RunWorkflow.
+func (s *RunWorkflowSuite) TestFeedbackDeadlineWritesSucceededOutcome() {
+	s.contractJSON = []byte(`{
+		"version":"1.0",
+		"states":[{"id":"monitoring"},{"id":"research"}],
+		"transitions":[
+			{"id":"3.14","from":"monitoring","to":"research","initiator":"scheduled","gate":null,"condition":"feedback task","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}
+		]
+	}`)
+	s.createRunOut.Status = "monitoring"
+	key := "deadline-outcome-1"
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:     outcomeWorkspace,
+		IdempotencyKey:  key,
+		Name:            "feedback deadline",
+		FeedbackTimeout: 1 * time.Millisecond,
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal("monitoring", result.Status)
+	s.expectTerminalOutcome(key, runs.OutcomeSucceeded)
+}
+
+// ── Cancel / completion race (first writer wins) ──────────────────
+
+// TestCancelDuringOutcomeWriteKeepsSucceededOutcome covers interleaving (a) of
+// the race: the kill arrives while the completion path is writing the outcome.
+// The write runs on a disconnected context, so it is not canceled and lands
+// first; nothing overwrites it and the run completes normally.
+func (s *RunWorkflowSuite) TestCancelDuringOutcomeWriteKeepsSucceededOutcome() {
+	key := "race-cancel-during-write-1"
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+
+	// Park the outcome write so the kill deterministically lands while it is in
+	// flight.
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.UpdateRunOutcomeInput) (workeract.UpdateRunOutcomeOutput, error) {
+		s.outcomeCalls = append(s.outcomeCalls, in)
+		s.outcomeAttempts++
+		once.Do(func() { close(inFlight) })
+		<-release
+		return workeract.UpdateRunOutcomeOutput{
+			RunID:   in.RunID.String(),
+			Outcome: in.Outcome,
+			Applied: true,
+		}, nil
+	}, activity.RegisterOptions{Name: UpdateRunOutcomeActivityName})
+
+	// The kill is requested only once the completion path is already writing the
+	// outcome, so the two writers overlap.
+	go func() {
+		<-inFlight
+		s.env.CancelWorkflow()
+		close(release)
+	}()
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "cancel during outcome write",
+	})
+	s.NoError(err, "the write is not canceled, so the run completes normally")
+	s.Require().NotNil(result)
+	s.expectTerminalOutcome(key, runs.OutcomeSucceeded)
+}
+
+// TestCancelAfterSuccessIsGuardRejected covers interleaving (b) of the race: the
+// terminal outcome already landed, so the cancellation writer loses the guard.
+// The kill is still honored (the workflow completes as canceled), the stored
+// outcome is not overwritten, the rejection is logged at info and the write is
+// not retried (the store guard is the only authority).
+func (s *RunWorkflowSuite) TestCancelAfterSuccessIsGuardRejected() {
+	s.contractJSON = []byte(`{
+		"version":"1.0",
+		"states":[{"id":"build"},{"id":"release"}],
+		"transitions":[{"id":"3.12","from":"build","to":"release","initiator":"external_evidence","gate":"ci_green","condition":"ci green","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]
+	}`)
+	s.createRunOut.Status = "build"
+	// The store reports a run that is already closed with 'succeeded'.
+	s.outcomeApplied = false
+	s.outcomeStored = string(runs.OutcomeSucceeded)
+
+	key := "race-success-first-1"
+	s.env.RegisterDelayedCallback(func() {
+		s.env.CancelWorkflow()
+	}, 1*time.Millisecond)
+
+	_, err := s.runWorkflow(RunInput{
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "success wins",
+	})
+	s.Error(err)
+	s.True(temporal.IsCanceledError(err), "the kill still closes the workflow as canceled, got %v", err)
+
+	s.Require().Len(s.outcomeCalls, 1, "the losing writer must not retry")
+	s.Equal(string(runs.OutcomeCancelled), s.outcomeCalls[0].Outcome)
+	s.True(s.logs.has("info", "run outcome not applied"),
+		"a guard rejection must be logged at info, not raised as an error")
+	s.False(s.logs.has("error", "record run outcome failed"))
+}
+
+// TestOutcomeWriteIdempotentOnSecondAttempt pins the idempotency contract: the
+// store guard reports Applied == false for a repeated write, and the workflow
+// neither retries nor fails because of it.
+func (s *RunWorkflowSuite) TestOutcomeWriteIdempotentOnSecondAttempt() {
+	key := "outcome-idempotent-1"
+	s.outcomeApplied = false
+	s.outcomeStored = string(runs.OutcomeSucceeded)
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "idempotent outcome",
+	})
+	s.NoError(err, "a guard rejection must never fail the run")
+	s.Require().NotNil(result)
+	s.expectTerminalOutcome(key, runs.OutcomeSucceeded)
+	s.True(s.logs.has("info", "run outcome not applied"))
+}
+
+// ── Outcome write retry policy (mirrors PR #192) ──────────────────
+
+// TestOutcomeWriteTransientErrorIsRetried proves a transient database error on
+// the outcome write is retried by the activity policy and converges.
+func (s *RunWorkflowSuite) TestOutcomeWriteTransientErrorIsRetried() {
+	key := "outcome-transient-1"
+	s.outcomeFailFirst = 2
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "transient outcome error",
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal(3, s.outcomeAttempts, "two transient errors then the successful third attempt")
+	s.Require().Len(s.outcomeCalls, 3)
+	s.Equal(string(runs.OutcomeSucceeded), s.outcomeCalls[2].Outcome)
+	s.False(s.logs.has("error", "record run outcome failed"))
+}
+
+// TestOutcomeWriteRetryExhaustedIsLogged proves a write that fails every attempt
+// is logged and never fails the run: the outcome is best-effort, the run result
+// is not (the same swallow-and-log pattern as PR #192).
+func (s *RunWorkflowSuite) TestOutcomeWriteRetryExhaustedIsLogged() {
+	key := "outcome-exhausted-1"
+	s.outcomeAlwaysFail = true
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "outcome retry exhausted",
+	})
+	s.NoError(err, "a lost outcome must never fail the run")
+	s.Require().NotNil(result)
+	s.Equal("design", result.Status)
+	s.Equal(3, s.outcomeAttempts, "the write must be retried up to the activity MaximumAttempts")
+	s.True(s.logs.has("error", "record run outcome failed"),
+		"a lost outcome must be visible in the logs")
 }
