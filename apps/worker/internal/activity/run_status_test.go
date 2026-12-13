@@ -891,7 +891,8 @@ func TestUpdateRunOutcomeActivityNotFoundIsNoop(t *testing.T) {
 }
 
 func TestUpdateRunOutcomeActivityRejectsUnsupportedOutcome(t *testing.T) {
-	for _, outcome := range []string{"", "running", "succeeded", "failed", "unknown"} {
+	// "running" is not a terminal outcome and must never be written back.
+	for _, outcome := range []string{"", "running", "unknown"} {
 		t.Run(outcome, func(t *testing.T) {
 			input := validUpdateRunOutcomeInput()
 			input.Outcome = outcome
@@ -901,6 +902,36 @@ func TestUpdateRunOutcomeActivityRejectsUnsupportedOutcome(t *testing.T) {
 			requireNonRetryable(t, err, "InvalidInput")
 			if store.outcomeCalls != 0 {
 				t.Fatalf("store calls = %d, want 0", store.outcomeCalls)
+			}
+		})
+	}
+}
+
+// TestUpdateRunOutcomeActivityAcceptsTerminalOutcomes pins the #190 contract:
+// the activity accepts the three terminal outcomes and forwards each of them
+// unchanged to the guarded store write.
+func TestUpdateRunOutcomeActivityAcceptsTerminalOutcomes(t *testing.T) {
+	for _, outcome := range []runs.RunOutcome{
+		runs.OutcomeSucceeded, runs.OutcomeFailed, runs.OutcomeCancelled,
+	} {
+		t.Run(string(outcome), func(t *testing.T) {
+			input := validUpdateRunOutcomeInput()
+			input.Outcome = string(outcome)
+			store := &fakeRunStore{outcomeResult: runs.UpdateRunOutcomeResult{
+				RunID:   input.RunID,
+				Outcome: outcome,
+				Applied: true,
+			}}
+
+			output, err := NewUpdateRunOutcomeActivity(store).Execute(context.Background(), input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if output.Outcome != string(outcome) || !output.Applied {
+				t.Fatalf("output = %+v, want outcome %q applied", output, outcome)
+			}
+			if store.outcomeCalls != 1 || store.lastOutcome.Outcome != outcome {
+				t.Fatalf("store calls = %d, params = %+v", store.outcomeCalls, store.lastOutcome)
 			}
 		})
 	}

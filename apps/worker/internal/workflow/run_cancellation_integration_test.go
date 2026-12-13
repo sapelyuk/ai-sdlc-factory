@@ -153,8 +153,8 @@ func TestUpdateRunOutcomeActivityClosedRunIntegration(t *testing.T) {
 	key := "cancel-closed-1"
 	runID := runs.RunID(ws, key)
 	seedRunInStatus(t, ctx, pool, ws, key, runs.RunStatusMonitoring)
-	// The run already reached a terminal outcome (succeeded/failed land in #190;
-	// force it directly to model a completed run).
+	// The run already reached a terminal outcome: force it directly so the
+	// guard rejection is modeled without depending on a prior store write.
 	setRunOutcomeDirect(t, ctx, pool, ws, runID, runs.OutcomeSucceeded)
 
 	act := workeractivity.NewUpdateRunOutcomeActivity(store)

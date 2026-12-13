@@ -240,8 +240,9 @@ func (a *UpdateRunStatusActivity) Execute(ctx context.Context, input UpdateRunSt
 // ── UpdateRunOutcome ──────────────────────────────────────────────
 
 // UpdateRunOutcomeInput records how a run ended (ADR-027 point 3, ADR-028 §5).
-// For now the only accepted outcome is "cancelled" (the kill switch); terminal
-// succeeded/failed outcomes are tracked in #190.
+// The terminal outcomes are "succeeded" (RunWorkflow completed normally),
+// "failed" (RunWorkflow returned an error) and "cancelled" (kill switch).
+// "running" is not a terminal outcome and is rejected.
 type UpdateRunOutcomeInput struct {
 	WorkspaceID uuid.UUID `json:"workspace_id"`
 	RunID       uuid.UUID `json:"run_id"`
@@ -253,7 +254,7 @@ type UpdateRunOutcomeOutput struct {
 	RunID   string `json:"run_id"`
 	Outcome string `json:"outcome"`
 	// Applied is false when the run was already closed or already carried the
-	// requested outcome: the cancel is idempotent (ADR-028 §5).
+	// requested outcome: the call is idempotent (ADR-028 §5, #190).
 	Applied bool `json:"applied"`
 }
 
@@ -269,8 +270,10 @@ func NewUpdateRunOutcomeActivity(store runs.RunStore) *UpdateRunOutcomeActivity 
 	return &UpdateRunOutcomeActivity{store: store}
 }
 
-// Execute writes the outcome. A cancel of a missing or already-closed run is a
-// silent no-op: the kill switch is idempotent (ADR-028 §5).
+// Execute writes the outcome. The store guard keeps the first terminal outcome:
+// a write that loses the race against another writer (or a repeated write) is a
+// silent no-op that reports the stored value with Applied == false (ADR-028 §5,
+// #190). A missing run is a silent no-op too.
 func (a *UpdateRunOutcomeActivity) Execute(ctx context.Context, input UpdateRunOutcomeInput) (UpdateRunOutcomeOutput, error) {
 	if input.WorkspaceID == uuid.Nil {
 		return UpdateRunOutcomeOutput{}, invalidInput("workspace_id is required", nil)
@@ -279,9 +282,12 @@ func (a *UpdateRunOutcomeActivity) Execute(ctx context.Context, input UpdateRunO
 		return UpdateRunOutcomeOutput{}, invalidInput("run_id is required", nil)
 	}
 	outcome := runs.RunOutcome(input.Outcome)
-	if outcome != runs.OutcomeCancelled {
+	switch outcome {
+	case runs.OutcomeSucceeded, runs.OutcomeFailed, runs.OutcomeCancelled:
+	default:
 		return UpdateRunOutcomeOutput{}, invalidInput(
-			fmt.Sprintf("outcome %q is not allowed: only %q is accepted", input.Outcome, runs.OutcomeCancelled), nil)
+			fmt.Sprintf("outcome %q is not allowed: expected one of %q, %q, %q", input.Outcome,
+				runs.OutcomeSucceeded, runs.OutcomeFailed, runs.OutcomeCancelled), nil)
 	}
 
 	result, err := a.store.UpdateRunOutcome(ctx, runs.UpdateRunOutcomeParams{
@@ -291,8 +297,8 @@ func (a *UpdateRunOutcomeActivity) Execute(ctx context.Context, input UpdateRunO
 	})
 	if err != nil {
 		if errors.Is(err, runs.ErrNotFound) {
-			// The run row is gone: there is nothing to record. Cancelling a
-			// closed run is a no-op, not a failure (ADR-028 §5).
+			// The run row is gone: there is nothing to record. Closing a
+			// missing run is a no-op, not a failure (ADR-028 §5, #190).
 			return UpdateRunOutcomeOutput{RunID: input.RunID.String(), Outcome: input.Outcome}, nil
 		}
 		return UpdateRunOutcomeOutput{}, mapRunStoreError(err)

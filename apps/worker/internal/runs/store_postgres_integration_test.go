@@ -245,6 +245,92 @@ func TestPostgresStoreRunLifecycle(t *testing.T) {
 	assert.True(t, errors.Is(err, ErrNotFound), "error = %v", err)
 }
 
+// TestPostgresStoreRunTerminalOutcome covers the #190 outcome values: the store
+// accepts 'succeeded' and 'failed' from RunWorkflow, never touches runs.status,
+// and keeps the first writer wins guard for every terminal value. Skipped when
+// Docker is unavailable.
+func TestPostgresStoreRunTerminalOutcome(t *testing.T) {
+	pool := startRunsPostgres(t, "runs_outcome_test")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	t.Cleanup(cancel)
+
+	store := NewPostgresStore(pool)
+	ws := uuid.New()
+	seedWorkspace(t, ctx, pool, ws, "runs-outcome")
+
+	newRun := func(t *testing.T, key string) uuid.UUID {
+		t.Helper()
+		res, err := store.CreateRun(ctx, CreateRunParams{
+			WorkspaceID: ws, IdempotencyKey: key, Name: "Run " + key,
+		})
+		require.NoError(t, err)
+		require.Equal(t, OutcomeRunning, res.Run.Outcome)
+		return res.Run.ID
+	}
+
+	// ── succeeded ─────────────────────────────────────────────
+	succeededID := newRun(t, "command-succeeded")
+	succeeded, err := store.UpdateRunOutcome(ctx, UpdateRunOutcomeParams{
+		WorkspaceID: ws, RunID: succeededID, Outcome: OutcomeSucceeded,
+	})
+	require.NoError(t, err)
+	require.True(t, succeeded.Applied)
+	assert.Equal(t, OutcomeSucceeded, succeeded.Outcome)
+
+	afterSucceeded, err := store.GetRun(ctx, ws, succeededID)
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeSucceeded, afterSucceeded.Outcome)
+	assert.Equal(t, RunStatusIdea, afterSucceeded.Status,
+		"the outcome write must not change the SDLC status (ADR-027 point 1)")
+
+	// A replay of the same terminal outcome is idempotent.
+	replay, err := store.UpdateRunOutcome(ctx, UpdateRunOutcomeParams{
+		WorkspaceID: ws, RunID: succeededID, Outcome: OutcomeSucceeded,
+	})
+	require.NoError(t, err)
+	assert.False(t, replay.Applied)
+	assert.Equal(t, OutcomeSucceeded, replay.Outcome)
+
+	// First writer wins: a later cancel must not overwrite 'succeeded'.
+	cancelled, err := store.UpdateRunOutcome(ctx, UpdateRunOutcomeParams{
+		WorkspaceID: ws, RunID: succeededID, Outcome: OutcomeCancelled,
+	})
+	require.NoError(t, err)
+	assert.False(t, cancelled.Applied)
+	assert.Equal(t, OutcomeSucceeded, cancelled.Outcome)
+
+	// ── failed ────────────────────────────────────────────────
+	failedID := newRun(t, "command-failed")
+	// Move the run away from the initial status first, so the assertion below
+	// proves the outcome write leaves a non-default status alone as well.
+	_, err = store.UpdateRunStatus(ctx, UpdateRunStatusParams{
+		WorkspaceID: ws, RunID: failedID, From: RunStatusIdea, To: RunStatusResearch,
+	})
+	require.NoError(t, err)
+
+	failed, err := store.UpdateRunOutcome(ctx, UpdateRunOutcomeParams{
+		WorkspaceID: ws, RunID: failedID, Outcome: OutcomeFailed,
+	})
+	require.NoError(t, err)
+	require.True(t, failed.Applied)
+	assert.Equal(t, OutcomeFailed, failed.Outcome)
+
+	afterFailed, err := store.GetRun(ctx, ws, failedID)
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeFailed, afterFailed.Outcome)
+	assert.Equal(t, RunStatusResearch, afterFailed.Status,
+		"the outcome write must not change the SDLC status (ADR-027 point 1)")
+
+	// A later success must not overwrite a failed run.
+	overwritten, err := store.UpdateRunOutcome(ctx, UpdateRunOutcomeParams{
+		WorkspaceID: ws, RunID: failedID, Outcome: OutcomeSucceeded,
+	})
+	require.NoError(t, err)
+	assert.False(t, overwritten.Applied)
+	assert.Equal(t, OutcomeFailed, overwritten.Outcome,
+		"a terminal outcome must not be overwritten (first writer wins)")
+}
+
 func seedWorkspace(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ws uuid.UUID, name string) {
 	t.Helper()
 	tx, err := pool.Begin(ctx)
@@ -256,9 +342,9 @@ func seedWorkspace(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ws uui
 	require.NoError(t, tx.Commit(ctx))
 }
 
-// setRunOutcome forces runs.outcome directly so a test can simulate a run that
-// already reached a terminal outcome (succeeded/failed land in #190, so there
-// is no store path that writes them yet).
+// setRunOutcome forces runs.outcome directly so a test can simulate a run whose
+// outcome was already terminal before the write under test (the store guard
+// refuses every later write, including a terminal-to-terminal overwrite).
 func setRunOutcome(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ws, runID uuid.UUID, outcome RunOutcome) {
 	t.Helper()
 	tx, err := pool.Begin(ctx)
