@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 
 	workeract "github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/activity"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/agent"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/audit"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/gates"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/handoff"
@@ -93,7 +95,11 @@ type RunWorkflowSuite struct {
 	outcomeFailFirst  int
 	outcomeAlwaysFail bool
 	outcomeAttempts   int
-	logs              *capturingLogger
+	// realChildBudgetAbort makes the registered TaskRunWorkflow child delegate
+	// to the real TaskRunWorkflow so a budget abort is produced by the real
+	// budget code (task_run_workflow.go) instead of a hand-crafted error.
+	realChildBudgetAbort bool
+	logs                 *capturingLogger
 }
 
 // capturingLogger records the workflow log records so a test can assert that a
@@ -200,6 +206,7 @@ func (s *RunWorkflowSuite) SetupTest() {
 	s.outcomeFailFirst = 0
 	s.outcomeAlwaysFail = false
 	s.outcomeAttempts = 0
+	s.realChildBudgetAbort = false
 
 	s.registerActivities()
 	s.registerChildWorkflow()
@@ -208,6 +215,15 @@ func (s *RunWorkflowSuite) SetupTest() {
 
 func (s *RunWorkflowSuite) registerChildWorkflow() {
 	s.env.RegisterWorkflowWithOptions(func(ctx workflow.Context, in TaskRunInput) (*TaskRunResult, error) {
+		if s.realChildBudgetAbort {
+			// Delegate to the real TaskRunWorkflow so the budget abort is
+			// produced by the real budget code (task_run_workflow.go), not a
+			// hand-crafted error. DefaultMaxSteps is a fixture necessity: the
+			// budget check only runs inside the step loop and RunWorkflow does
+			// not pass a budget, so a positive limit makes the abort reachable.
+			in.DefaultMaxSteps = 5
+			return TaskRunWorkflow(ctx, in)
+		}
 		// childErrFrom is the 1-based child call at which the child starts
 		// failing (0 disables the failure), so a test can fail the rework child
 		// while the per-state children succeed.
@@ -1278,20 +1294,34 @@ func (s *RunWorkflowSuite) TestAgentChildFailureWritesFailedOutcome() {
 	s.Contains(err.Error(), "run: agent idea")
 }
 
-// TestBudgetAbortWritesFailedOutcome covers the budget abort delivered by the
-// child workflow (PR #138): the run budget stop surfaces as a child error and is
-// a failure of the run. The steps and day-budget variants share this exact code
-// path (the child returns the abort error; RunWorkflow has no budget logic).
+// TestBudgetAbortWritesFailedOutcome exercises the real budget-abort boundary
+// that RunWorkflow actually observes. RunWorkflow's direct child is
+// TaskRunWorkflow (run_workflow.go:497, not ChainWorkflow), so a task/step
+// budget abort from #138 produced by the real TaskRunWorkflow
+// (task_run_workflow.go:306-326) surfaces at the child-workflow boundary and is
+// wrapped at run_workflow.go:341. The run is a failure and records
+// outcome='failed'.
+//
+// Variant chosen: drive the real TaskRunWorkflow child (with a positive
+// DefaultMaxSteps so the budget check is reachable) and let the real budget
+// code abort, rather than injecting a hand-crafted error. The run/day budget
+// abort is produced by ChainWorkflow under SDLCWorkflow (sdlc_workflow.go:82) —
+// a separate tree, not a child of RunWorkflow.
 func (s *RunWorkflowSuite) TestBudgetAbortWritesFailedOutcome() {
 	key := "fail-budget-1"
-	s.childErr = errors.New("workflow: budget exceeded at step 3: max_cost_usd")
-	s.childErrFrom = 1
+	s.realChildBudgetAbort = true
+	s.env.RegisterActivityWithOptions(func(_ context.Context, _ agent.StepInput) (*agent.StepResult, error) {
+		return &agent.StepResult{BudgetExceeded: true, BudgetExceededReason: "max_cost_usd"}, nil
+	}, activity.RegisterOptions{Name: AgentStepActivityName})
 
 	_, err := s.runWorkflow(RunInput{
 		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "budget abort",
 	})
 	s.expectFailedRun(err, key)
-	s.Contains(err.Error(), "budget exceeded")
+	s.Contains(err.Error(), "run: agent idea",
+		"the abort must surface at the RunWorkflow child boundary (run_workflow.go:341)")
+	s.Contains(err.Error(), "budget exceeded",
+		"the error must be the real TaskRunWorkflow budget abort")
 }
 
 // TestGateFailureWritesFailedOutcome covers a gate activity failure (retries
@@ -1476,7 +1506,7 @@ func (s *RunWorkflowSuite) TestOutcomeWriteIdempotentOnSecondAttempt() {
 	s.True(s.logs.has("info", "run outcome not applied"))
 }
 
-// ── Outcome write retry policy (mirrors PR #192) ──────────────────
+// ── Outcome write retry policy (#190 invariant) ───────────────────
 
 // TestOutcomeWriteTransientErrorIsRetried proves a transient database error on
 // the outcome write is retried by the activity policy and converges.
@@ -1495,20 +1525,54 @@ func (s *RunWorkflowSuite) TestOutcomeWriteTransientErrorIsRetried() {
 	s.False(s.logs.has("error", "record run outcome failed"))
 }
 
-// TestOutcomeWriteRetryExhaustedIsLogged proves a write that fails every attempt
-// is logged and never fails the run: the outcome is best-effort, the run result
-// is not (the same swallow-and-log pattern as PR #192).
-func (s *RunWorkflowSuite) TestOutcomeWriteRetryExhaustedIsLogged() {
-	key := "outcome-exhausted-1"
-	s.outcomeAlwaysFail = true
+// TestOutcomeWriteRetriedUntilAppliedUnderPersistentDBFailure proves the #190
+// invariant: RunWorkflow does not close while the terminal outcome has not been
+// applied. The outcome write retries are uncapped (MaximumAttempts 0) with a
+// bounded backoff, so a persistently failing database keeps the workflow open
+// past the old 3-attempt cap; the run completes only after a successful write.
+// The failure is healed through the test environment timer, which also proves
+// the retries keep firing while the write is unapplied.
+func (s *RunWorkflowSuite) TestOutcomeWriteRetriedUntilAppliedUnderPersistentDBFailure() {
+	key := "outcome-persistent-failure-1"
+	var fail atomic.Bool
+	fail.Store(true)
+	var attempts atomic.Int32
+	var attemptsAtRecovery atomic.Int32
+	var completedAtRecovery atomic.Bool
+
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.UpdateRunOutcomeInput) (workeract.UpdateRunOutcomeOutput, error) {
+		attempts.Add(1)
+		if fail.Load() {
+			// A transient database error: retryable by the activity policy.
+			return workeract.UpdateRunOutcomeOutput{}, errors.New("connection reset")
+		}
+		return workeract.UpdateRunOutcomeOutput{
+			RunID:   in.RunID.String(),
+			Outcome: in.Outcome,
+			Applied: true,
+		}, nil
+	}, activity.RegisterOptions{Name: UpdateRunOutcomeActivityName})
+
+	// Let the write fail long enough to exceed the old 3-attempt cap, then heal
+	// the database. 90s of virtual time covers attempts at 0,1,3,7,15,31,63s;
+	// the next retry (after the 1-minute capped interval) lands the write.
+	s.env.RegisterDelayedCallback(func() {
+		attemptsAtRecovery.Store(attempts.Load())
+		completedAtRecovery.Store(s.env.IsWorkflowCompleted())
+		fail.Store(false)
+	}, 90*time.Second)
 
 	result, err := s.runWorkflow(RunInput{
-		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "outcome retry exhausted",
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "persistent outcome failure",
 	})
-	s.NoError(err, "a lost outcome must never fail the run")
+	s.NoError(err, "the run completes once the outcome write succeeds")
 	s.Require().NotNil(result)
-	s.Equal("design", result.Status)
-	s.Equal(3, s.outcomeAttempts, "the write must be retried up to the activity MaximumAttempts")
-	s.True(s.logs.has("error", "record run outcome failed"),
-		"a lost outcome must be visible in the logs")
+	s.False(completedAtRecovery.Load(),
+		"the workflow must stay open while the outcome is unapplied")
+	s.Greater(attemptsAtRecovery.Load(), int32(3),
+		"retries are uncapped: the workflow must keep retrying past the old 3-attempt cap")
+	s.Greater(attempts.Load(), attemptsAtRecovery.Load(),
+		"the write must be applied on a later attempt, not the recovery attempt")
+	s.False(s.logs.has("error", "record run outcome failed"),
+		"a retryable database error must not be logged as a lost outcome")
 }

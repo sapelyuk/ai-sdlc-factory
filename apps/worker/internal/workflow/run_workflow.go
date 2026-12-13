@@ -111,9 +111,7 @@ const (
 	maxConflictRetries     = 3 // bounded re-read/reeval on StatusConflict (ADR-027 point 2)
 )
 
-// runActivityOptions is the default activity options for RunWorkflow. The
-// outcome writer reuses the same options on its disconnected context so every
-// outcome write keeps the identical timeout and retry policy (ADR-028 §5).
+// runActivityOptions is the default activity options for RunWorkflow.
 var runActivityOptions = workflow.ActivityOptions{
 	StartToCloseTimeout: 30 * time.Second,
 	RetryPolicy: &temporal.RetryPolicy{
@@ -121,6 +119,22 @@ var runActivityOptions = workflow.ActivityOptions{
 		BackoffCoefficient: 2.0,
 		MaximumInterval:    30 * time.Second,
 		MaximumAttempts:    3,
+	},
+}
+
+// outcomeActivityOptions is the activity policy of the terminal-outcome writer.
+// Retries are uncapped (MaximumAttempts 0) with a bounded backoff: RunWorkflow
+// must not close while the terminal outcome has not been applied, so a
+// transient database error is retried until it succeeds (ADR-027 §3). A
+// validation error is non-retryable (InvalidInput) and never reaches this loop.
+// The bounded MaximumInterval keeps the retry cadence sane under a long outage.
+var outcomeActivityOptions = workflow.ActivityOptions{
+	StartToCloseTimeout: 30 * time.Second,
+	RetryPolicy: &temporal.RetryPolicy{
+		InitialInterval:    time.Second,
+		BackoffCoefficient: 2.0,
+		MaximumInterval:    time.Minute,
+		MaximumAttempts:    0,
 	},
 }
 
@@ -177,7 +191,8 @@ func RunWorkflow(ctx workflow.Context, input RunInput) (*RunResult, error) {
 	// RunWorkflow returns, so the outcome is persisted while the execution is
 	// still open in the Temporal history: the kill endpoint pre-check
 	// (outcome != 'running' → 409, ADR-028 §5) cannot observe a stale
-	// 'running' after the run has ended.
+	// 'running' after the run has ended. Retries are uncapped with bounded
+	// backoff, so RunWorkflow does not close while the outcome is unapplied.
 	outcome := runs.OutcomeSucceeded
 	if body.err != nil {
 		outcome = runs.OutcomeFailed
@@ -258,11 +273,15 @@ func isWorkflowCanceled(ctx workflow.Context) bool {
 // a kill arrives while it is in flight — a plain awaited activity would be
 // canceled and leave the row at outcome='running' on a closed execution.
 //
-// The write is best-effort: it must never mask the run result it reports.
+// The write is awaited, not best-effort: retries are uncapped with bounded
+// backoff, so a transient database error blocks the workflow (and the kill
+// path) until the outcome lands. A guard rejection is a no-op; only a
+// non-retryable error (invalid input — a programming error) is logged and
+// returned from, because it can never be applied.
 func recordOutcome(ctx workflow.Context, workspaceID, runID uuid.UUID, outcome runs.RunOutcome) {
 	dctx, cancel := workflow.NewDisconnectedContext(ctx)
 	defer cancel()
-	dctx = workflow.WithActivityOptions(dctx, runActivityOptions)
+	dctx = workflow.WithActivityOptions(dctx, outcomeActivityOptions)
 	var out activity.UpdateRunOutcomeOutput
 	if err := workflow.ExecuteActivity(dctx, UpdateRunOutcomeActivityName,
 		activity.UpdateRunOutcomeInput{
@@ -270,8 +289,9 @@ func recordOutcome(ctx workflow.Context, workspaceID, runID uuid.UUID, outcome r
 			RunID:       runID,
 			Outcome:     string(outcome),
 		}).Get(dctx, &out); err != nil {
-		// Best-effort: the write must never mask the run result, but a lost
-		// outcome after all retries must be visible in the logs.
+		// Only a non-retryable error reaches here: outcomeActivityOptions
+		// retries database errors forever, so the write cannot be applied. Keep
+		// the bug visible without masking the run result.
 		workflow.GetLogger(ctx).Error("record run outcome failed",
 			"run_id", runID, "outcome", string(outcome), "error", err)
 		return
