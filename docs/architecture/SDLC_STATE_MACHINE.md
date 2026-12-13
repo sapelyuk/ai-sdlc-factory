@@ -191,13 +191,18 @@ conflict fails the workflow and is escalated to a human (issue #40).
   issue #190): `RunWorkflow` writes `succeeded` on normal completion and
   `failed` on failure completion through the guarded `UpdateRunOutcome` write
   (`WHERE outcome = 'running'`, so the first terminal outcome wins), and
-  `cancelled` on a kill (ADR-028 §5). The outcome write never changes
-  `runs.status`.
+  `cancelled` on a kill (ADR-028 §5). The workflow does not close while the
+  terminal outcome has not been applied: the write retries are uncapped with a
+  bounded backoff, and a guard rejection is accepted as first-writer-wins. A
+  feedback-timeout exit (the Monitoring → Research loop stopping at its deadline,
+  §7) is a designed normal stop, not an escalation failure, so it is recorded as
+  `succeeded`. The outcome write never changes `runs.status`.
 
 ## Document changes
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.6 | 13.12.2026 | Section 10: outcome write invariant (no close while the outcome is unapplied, uncapped bounded-backoff retries, guard rejection is first-writer-wins); feedback-timeout exit recorded as `succeeded` (#190, ADR-027 §3). |
 | 1.5 | 12.12.2026 | Section 10: `runs.outcome` terminal write on completion/failure (#190, ADR-027 §3). |
 | 1.4 | 03.12.2026 | Section 10: bounded conflict re-reads, one-based transition sequence, stay_in_state records; section 7: max_conflict_rereads breaker and non-escalating deadline/rejection semantics (ADR-027) |
 | 1.2 | 26.11.2026 | Completed section 3 with all 15 transitions and linked it to the machine-readable contract |
