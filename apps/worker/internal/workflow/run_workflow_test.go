@@ -87,14 +87,13 @@ type RunWorkflowSuite struct {
 	outcomeCalls      []workeract.UpdateRunOutcomeInput
 	// Outcome write control (#190): outcomeApplied models the store guard
 	// (false = the run is already closed, Applied == false), outcomeStored is
-	// the terminal outcome the guard reports back, and the two failure knobs
-	// inject transient database errors so the activity retry policy is
+	// the terminal outcome the guard reports back, and the failure knob
+	// injects transient database errors so the activity retry policy is
 	// exercised.
-	outcomeApplied    bool
-	outcomeStored     string
-	outcomeFailFirst  int
-	outcomeAlwaysFail bool
-	outcomeAttempts   int
+	outcomeApplied   bool
+	outcomeStored    string
+	outcomeFailFirst int
+	outcomeAttempts  int
 	// realChildBudgetAbort makes the registered TaskRunWorkflow child delegate
 	// to the real TaskRunWorkflow so a budget abort is produced by the real
 	// budget code (task_run_workflow.go) instead of a hand-crafted error.
@@ -204,7 +203,6 @@ func (s *RunWorkflowSuite) SetupTest() {
 	s.outcomeApplied = true
 	s.outcomeStored = ""
 	s.outcomeFailFirst = 0
-	s.outcomeAlwaysFail = false
 	s.outcomeAttempts = 0
 	s.realChildBudgetAbort = false
 
@@ -317,7 +315,7 @@ func (s *RunWorkflowSuite) registerActivities() {
 	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.UpdateRunOutcomeInput) (workeract.UpdateRunOutcomeOutput, error) {
 		s.outcomeCalls = append(s.outcomeCalls, in)
 		s.outcomeAttempts++
-		if s.outcomeAlwaysFail || s.outcomeAttempts <= s.outcomeFailFirst {
+		if s.outcomeAttempts <= s.outcomeFailFirst {
 			// A transient database error: retryable by the activity policy.
 			return workeract.UpdateRunOutcomeOutput{}, errors.New("connection reset")
 		}
@@ -1296,10 +1294,10 @@ func (s *RunWorkflowSuite) TestAgentChildFailureWritesFailedOutcome() {
 
 // TestBudgetAbortWritesFailedOutcome exercises the real budget-abort boundary
 // that RunWorkflow actually observes. RunWorkflow's direct child is
-// TaskRunWorkflow (run_workflow.go:497, not ChainWorkflow), so a task/step
+// TaskRunWorkflow (run_workflow.go:517, not ChainWorkflow), so a task/step
 // budget abort from #138 produced by the real TaskRunWorkflow
 // (task_run_workflow.go:306-326) surfaces at the child-workflow boundary and is
-// wrapped at run_workflow.go:341. The run is a failure and records
+// wrapped at run_workflow.go:361. The run is a failure and records
 // outcome='failed'.
 //
 // Variant chosen: drive the real TaskRunWorkflow child (with a positive
@@ -1319,7 +1317,7 @@ func (s *RunWorkflowSuite) TestBudgetAbortWritesFailedOutcome() {
 	})
 	s.expectFailedRun(err, key)
 	s.Contains(err.Error(), "run: agent idea",
-		"the abort must surface at the RunWorkflow child boundary (run_workflow.go:341)")
+		"the abort must surface at the RunWorkflow child boundary (run_workflow.go:361)")
 	s.Contains(err.Error(), "budget exceeded",
 		"the error must be the real TaskRunWorkflow budget abort")
 }
