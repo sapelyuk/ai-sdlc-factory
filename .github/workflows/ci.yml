@@ -87,7 +87,7 @@ jobs:
       - name: Run tests
         working-directory: ${{ matrix.app.dir }}
         run: |
-          go test -v -coverprofile=coverage.txt -covermode=atomic ./...
+          go test -race -v -coverprofile=coverage.txt -covermode=atomic ./...
 
       - name: Coverage gate (>=80% per package)
         working-directory: ${{ matrix.app.dir }}
