@@ -250,6 +250,43 @@ func TestCreate_201StartsWorkflowWithDerivedRunID(t *testing.T) {
 	}
 }
 
+// TestCreate_ProjectsBudgetFields verifies that the team budget resolved from
+// the registry is projected onto the started workflow input (issue #197):
+// run/day limits, the task-level pair and the documented defaults.
+func TestCreate_ProjectsBudgetFields(t *testing.T) {
+	repo := &fakeRepo{getErr: domain.ErrNotFound}
+	wf := &fakeWorkflow{}
+	resolver := &fakeResolver{versions: ResolvedVersions{
+		TeamVersion:       "1.0.0",
+		ProcessVersion:    "1.0.0",
+		MaxCostUSD:        50.0,
+		MaxSteps:          500,
+		DayMaxCostUSD:     200.0,
+		DefaultMaxCostUSD: 5.0,
+		DefaultMaxSteps:   100,
+	}}
+	h, _ := newHandler(t, repo, wf, nil, resolver)
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs", createBody, true)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+	input, ok := wf.lastExecArg.(runInput)
+	if !ok {
+		t.Fatalf("workflow arg type = %T, want runInput", wf.lastExecArg)
+	}
+	type budgetFields struct {
+		cost, day, defCost float64
+		steps, defSteps    int
+	}
+	got := budgetFields{input.MaxCostUSD, input.DayMaxCostUSD, input.DefaultMaxCostUSD, input.MaxSteps, input.DefaultMaxSteps}
+	want := budgetFields{50.0, 200.0, 5.0, 500, 100}
+	if got != want {
+		t.Errorf("budget projection = %+v, want %+v", got, want)
+	}
+}
+
 func TestCreate_409WhenRunExists(t *testing.T) {
 	existing := &domain.RunDetail{Run: domain.Run{ID: uuid.New()}}
 	repo := &fakeRepo{detail: existing}

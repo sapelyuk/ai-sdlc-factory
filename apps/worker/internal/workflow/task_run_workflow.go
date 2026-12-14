@@ -99,6 +99,27 @@ func TaskRunWorkflow(ctx workflow.Context, input TaskRunInput) (*TaskRunResult, 
 	if input.WorkspaceID == uuid.Nil {
 		return nil, fmt.Errorf("workflow: workspace_id is required")
 	}
+
+	// Resolve effective limits.
+	maxCost := input.DefaultMaxCostUSD
+	if input.MaxCostUSD > 0 {
+		maxCost = input.MaxCostUSD
+	}
+	maxSteps := input.DefaultMaxSteps
+	if input.MaxSteps > 0 {
+		maxSteps = input.MaxSteps
+	}
+	// Reject non-positive resolved limits at workflow start (issue #197).
+	// Without this guard a zero step limit skips the ReAct loop entirely and
+	// fails with the misleading "max steps 0 reached" error. InvalidInput is
+	// non-retryable and maps to outcome='failed' through the #190 invariant.
+	if maxSteps <= 0 || maxCost <= 0 {
+		return nil, temporal.NewNonRetryableApplicationError(
+			fmt.Sprintf("workflow: resolved budget limits must be positive (max_steps=%d, max_cost_usd=%.4f)",
+				maxSteps, maxCost),
+			"InvalidInput", nil)
+	}
+
 	actor := audit.ActorForRun(input.AgentID)
 
 	// Audit events are small writes; they get their own budget and must never
@@ -152,16 +173,6 @@ func TaskRunWorkflow(ctx workflow.Context, input TaskRunInput) (*TaskRunResult, 
 				"source":      input.IncomingHandoff.Metadata.GetSourceAgentID(),
 			},
 		})
-	}
-
-	// Resolve effective limits.
-	maxCost := input.DefaultMaxCostUSD
-	if input.MaxCostUSD > 0 {
-		maxCost = input.MaxCostUSD
-	}
-	maxSteps := input.DefaultMaxSteps
-	if input.MaxSteps > 0 {
-		maxSteps = input.MaxSteps
 	}
 
 	var effectiveHandoff *handoff.HandoffPackage
