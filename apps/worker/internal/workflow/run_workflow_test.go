@@ -1327,8 +1327,9 @@ func (s *RunWorkflowSuite) TestBudgetAbortWritesFailedOutcome() {
 }
 
 // TestRunAgentChild_PassesEffectiveLimits verifies that RunWorkflow forwards
-// the effective task-level limits and configured defaults to both the
-// per-state agent child and the rework child (issue #197).
+// the task-level budget pair and nothing else: the run/day limits of RunInput
+// are aggregate-only and must not reach a child as a per-task override
+// (SYSTEM_DESIGN.md §11.4, issue #197).
 func (s *RunWorkflowSuite) TestRunAgentChild_PassesEffectiveLimits() {
 	call := 0
 	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.GateCheckInput) (workeract.GateCheckOutput, error) {
@@ -1361,12 +1362,12 @@ func (s *RunWorkflowSuite) TestRunAgentChild_PassesEffectiveLimits() {
 	s.Require().NotEmpty(s.childInputs, "agent children must be started")
 	reworkSeen := false
 	for _, in := range s.childInputs {
-		s.Equal(10.0, in.MaxCostUSD, "task cost override must be forwarded")
-		s.Equal(100, in.MaxSteps, "task step override must be forwarded")
+		// Task-level overrides stay unset: resolution falls back to the
+		// forwarded defaults, so a child never inherits the run budget.
+		s.Equal(0.0, in.MaxCostUSD, "run-level cost must not become a task override")
+		s.Equal(0, in.MaxSteps, "run-level steps must not become a task override")
 		s.Equal(3.0, in.DefaultMaxCostUSD, "default cost must be forwarded")
 		s.Equal(60, in.DefaultMaxSteps, "default steps must be forwarded")
-		s.Greater(in.MaxCostUSD, in.DefaultMaxCostUSD, "override must exceed default")
-		s.Greater(in.MaxSteps, in.DefaultMaxSteps, "override must exceed default")
 		if len(in.IncomingFeedback) > 0 {
 			reworkSeen = true
 		}
