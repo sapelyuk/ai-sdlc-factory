@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -846,6 +847,46 @@ func keysOf(m map[string]json.RawMessage) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// TestRunInput_BudgetWireKeys pins the JSON wire keys of the five budget fields
+// on runInput. The API and the worker (workflow.RunInput) are separate modules
+// that share the wire contract by convention, so a renamed tag would silently
+// decode to zero in the worker and trip the TaskRunInput InvalidInput guard
+// (max_steps/max_cost_usd must be positive) on every production run (issue
+// #197). Mirrors TestBuildSnapshot_Shape.
+func TestRunInput_BudgetWireKeys(t *testing.T) {
+	input := runInput{
+		MaxCostUSD:        50.0,
+		MaxSteps:          500,
+		DayMaxCostUSD:     200.0,
+		DefaultMaxCostUSD: 5.0,
+		DefaultMaxSteps:   100,
+	}
+	raw, err := json.Marshal(input)
+	if err != nil {
+		t.Fatalf("marshal runInput: %v", err)
+	}
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("runInput is not valid JSON: %v", err)
+	}
+	// Remove every non-budget wire key (uuid.UUID zero values are arrays and are
+	// not omitted by encoding/json), so the remaining key set is exactly the five
+	// budget wire keys.
+	for _, key := range []string{
+		"workspace_id", "run_id", "idempotency_key", "name", "goal",
+		"requested_by", "specs_snapshot",
+	} {
+		delete(decoded, key)
+	}
+	want := []string{
+		"day_max_cost_usd", "default_max_cost_usd", "default_max_steps",
+		"max_cost_usd", "max_steps",
+	}
+	if got := keysOf(decoded); !reflect.DeepEqual(got, want) {
+		t.Errorf("budget wire keys = %v, want exactly %v", got, want)
+	}
 }
 
 // --- KillRun ---
