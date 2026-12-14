@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -247,6 +249,43 @@ func TestCreate_201StartsWorkflowWithDerivedRunID(t *testing.T) {
 	run := decode[domain.Run](t, rec)
 	if run.ID != wantRunID || run.Status != "idea" || run.Outcome != "running" {
 		t.Errorf("created run = %#v", run)
+	}
+}
+
+// TestCreate_ProjectsBudgetFields verifies that the team budget resolved from
+// the registry is projected onto the started workflow input (issue #197):
+// run/day limits, the task-level pair and the documented defaults.
+func TestCreate_ProjectsBudgetFields(t *testing.T) {
+	repo := &fakeRepo{getErr: domain.ErrNotFound}
+	wf := &fakeWorkflow{}
+	resolver := &fakeResolver{versions: ResolvedVersions{
+		TeamVersion:       "1.0.0",
+		ProcessVersion:    "1.0.0",
+		MaxCostUSD:        50.0,
+		MaxSteps:          500,
+		DayMaxCostUSD:     200.0,
+		DefaultMaxCostUSD: 5.0,
+		DefaultMaxSteps:   100,
+	}}
+	h, _ := newHandler(t, repo, wf, nil, resolver)
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs", createBody, true)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+	input, ok := wf.lastExecArg.(runInput)
+	if !ok {
+		t.Fatalf("workflow arg type = %T, want runInput", wf.lastExecArg)
+	}
+	type budgetFields struct {
+		cost, day, defCost float64
+		steps, defSteps    int
+	}
+	got := budgetFields{input.MaxCostUSD, input.DayMaxCostUSD, input.DefaultMaxCostUSD, input.MaxSteps, input.DefaultMaxSteps}
+	want := budgetFields{50.0, 200.0, 5.0, 500, 100}
+	if got != want {
+		t.Errorf("budget projection = %+v, want %+v", got, want)
 	}
 }
 
@@ -754,6 +793,99 @@ func TestBuildSnapshot(t *testing.T) {
 	}
 	if decoded.TeamVersion != "1.2.3" || decoded.ProcessVersion != "4.5.6" || len(decoded.RoleVersions) != 1 {
 		t.Errorf("snapshot = %#v", decoded)
+	}
+}
+
+// TestBuildSnapshot_Shape pins the specs_snapshot JSON shape: exactly the
+// version fields, no budget keys. The snapshot is a contract artifact
+// (ADR-027 point 6); leaking budget fields into it would silently change the
+// pinned shape (issue #197).
+func TestBuildSnapshot_Shape(t *testing.T) {
+	snapshot, err := buildSnapshot(ResolvedVersions{
+		TeamVersion:    "1.2.3",
+		ProcessVersion: "4.5.6",
+		RoleVersions:   []RoleVersion{{Name: "dev", Version: "1.0.0"}},
+		// Budget fields are present on the resolver result but must not be
+		// serialized into the snapshot.
+		MaxCostUSD:        50.0,
+		MaxSteps:          500,
+		DayMaxCostUSD:     200.0,
+		DefaultMaxCostUSD: 5.0,
+		DefaultMaxSteps:   100,
+	})
+	if err != nil {
+		t.Fatalf("buildSnapshot: %v", err)
+	}
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(snapshot, &decoded); err != nil {
+		t.Fatalf("snapshot is not valid JSON: %v", err)
+	}
+	want := []string{"process_version", "role_versions", "team_version"}
+	if len(decoded) != len(want) {
+		t.Fatalf("snapshot keys = %v, want exactly %v", keysOf(decoded), want)
+	}
+	for _, key := range want {
+		if _, ok := decoded[key]; !ok {
+			t.Errorf("snapshot is missing key %q", key)
+		}
+	}
+	for _, key := range []string{
+		"max_cost_usd", "max_steps", "day_max_cost_usd",
+		"default_max_cost_usd", "default_max_steps",
+	} {
+		if _, ok := decoded[key]; ok {
+			t.Errorf("snapshot must not contain budget key %q", key)
+		}
+	}
+}
+
+// keysOf returns the sorted keys of a decoded JSON object.
+func keysOf(m map[string]json.RawMessage) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// TestRunInput_BudgetWireKeys pins the JSON wire keys of the five budget fields
+// on runInput. The API and the worker (workflow.RunInput) are separate modules
+// that share the wire contract by convention, so a renamed tag would silently
+// decode to zero in the worker and trip the TaskRunInput InvalidInput guard
+// (max_steps/max_cost_usd must be positive) on every production run (issue
+// #197). Mirrors TestBuildSnapshot_Shape.
+func TestRunInput_BudgetWireKeys(t *testing.T) {
+	input := runInput{
+		MaxCostUSD:        50.0,
+		MaxSteps:          500,
+		DayMaxCostUSD:     200.0,
+		DefaultMaxCostUSD: 5.0,
+		DefaultMaxSteps:   100,
+	}
+	raw, err := json.Marshal(input)
+	if err != nil {
+		t.Fatalf("marshal runInput: %v", err)
+	}
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("runInput is not valid JSON: %v", err)
+	}
+	// Remove every non-budget wire key (uuid.UUID zero values are arrays and are
+	// not omitted by encoding/json), so the remaining key set is exactly the five
+	// budget wire keys.
+	for _, key := range []string{
+		"workspace_id", "run_id", "idempotency_key", "name", "goal",
+		"requested_by", "specs_snapshot",
+	} {
+		delete(decoded, key)
+	}
+	want := []string{
+		"day_max_cost_usd", "default_max_cost_usd", "default_max_steps",
+		"max_cost_usd", "max_steps",
+	}
+	if got := keysOf(decoded); !reflect.DeepEqual(got, want) {
+		t.Errorf("budget wire keys = %v, want exactly %v", got, want)
 	}
 }
 

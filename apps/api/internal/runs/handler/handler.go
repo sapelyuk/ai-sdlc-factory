@@ -65,6 +65,13 @@ type ResolvedVersions struct {
 	TeamVersion    string
 	ProcessVersion string
 	RoleVersions   []RoleVersion
+	// Budget projection from TeamSpec.budget (issue #197). Run/day limits are
+	// carried now and enforced in PR B; defaults go to every agent child.
+	MaxCostUSD        float64
+	MaxSteps          int
+	DayMaxCostUSD     float64
+	DefaultMaxCostUSD float64
+	DefaultMaxSteps   int
 }
 
 // RunHandler serves /api/v1/runs, /api/v1/runs/{id} and the stage/task reads.
@@ -226,13 +233,18 @@ func (h *RunHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	input := runInput{
-		WorkspaceID:    workspaceID,
-		RunID:          runID,
-		IdempotencyKey: req.IdempotencyKey,
-		Name:           req.Name,
-		Goal:           req.Goal,
-		RequestedBy:    authorID,
-		SpecsSnapshot:  snapshot,
+		WorkspaceID:       workspaceID,
+		RunID:             runID,
+		IdempotencyKey:    req.IdempotencyKey,
+		Name:              req.Name,
+		Goal:              req.Goal,
+		RequestedBy:       authorID,
+		SpecsSnapshot:     snapshot,
+		MaxCostUSD:        resolved.MaxCostUSD,
+		MaxSteps:          resolved.MaxSteps,
+		DayMaxCostUSD:     resolved.DayMaxCostUSD,
+		DefaultMaxCostUSD: resolved.DefaultMaxCostUSD,
+		DefaultMaxSteps:   resolved.DefaultMaxSteps,
 	}
 	_, err = client.ExecuteWorkflow(r.Context(), temporalclient.StartWorkflowOptions{
 		ID:        "run-" + runID.String(),
@@ -505,7 +517,11 @@ type specsSnapshot struct {
 }
 
 func buildSnapshot(resolved ResolvedVersions) ([]byte, error) {
-	return json.Marshal(specsSnapshot(resolved))
+	return json.Marshal(specsSnapshot{
+		TeamVersion:    resolved.TeamVersion,
+		ProcessVersion: resolved.ProcessVersion,
+		RoleVersions:   resolved.RoleVersions,
+	})
 }
 
 // runInput mirrors the JSON shape of the worker's workflow.RunInput. The API
@@ -518,6 +534,13 @@ type runInput struct {
 	Goal           string    `json:"goal,omitempty"`
 	RequestedBy    uuid.UUID `json:"requested_by,omitempty"`
 	SpecsSnapshot  []byte    `json:"specs_snapshot,omitempty"`
+	// Budget projection from TeamSpec.budget (issue #197). Run/day limits are
+	// carried now and enforced in PR B; defaults go to every agent child.
+	MaxCostUSD        float64 `json:"max_cost_usd,omitempty"`
+	MaxSteps          int     `json:"max_steps,omitempty"`
+	DayMaxCostUSD     float64 `json:"day_max_cost_usd,omitempty"`
+	DefaultMaxCostUSD float64 `json:"default_max_cost_usd"`
+	DefaultMaxSteps   int     `json:"default_max_steps"`
 }
 
 // transitionSignal mirrors the JSON shape of the worker's TransitionCommand.

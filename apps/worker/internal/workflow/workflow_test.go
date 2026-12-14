@@ -3,12 +3,14 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/agent"
@@ -425,6 +427,50 @@ func (s *TaskRunSuite) TestSDLCWorkflow_Minimal() {
 	s.NoError(s.env.GetWorkflowResult(&result))
 	s.NotNil(result)
 	s.Equal("SDLC done", result.Goal)
+}
+
+// TestTaskRunWorkflow_RejectsZeroStepsLimit verifies the #197 guard: a
+// non-positive resolved step limit is rejected at workflow start with a
+// non-retryable InvalidInput instead of silently skipping the ReAct loop.
+func (s *TaskRunSuite) TestTaskRunWorkflow_RejectsZeroStepsLimit() {
+	s.env.ExecuteWorkflow(TaskRunWorkflow, TaskRunInput{
+		TaskRunID:         "test-run-zero-steps",
+		WorkspaceID:       uuid.MustParse("11111111-1111-4111-8111-111111111111"),
+		Profile:           "code-fast",
+		DefaultMaxCostUSD: 3.0,
+		DefaultMaxSteps:   0,
+	})
+	s.True(s.env.IsWorkflowCompleted())
+	err := s.env.GetWorkflowError()
+	s.Error(err)
+	requireWorkflowNonRetryable(s.T(), err, "InvalidInput")
+	s.Empty(s.auditEvents.events, "an invalid budget must fail before the run starts")
+}
+
+// TestTaskRunWorkflow_RejectsZeroCostLimit is the cost counterpart of the #197
+// guard: a non-positive resolved cost limit is rejected with InvalidInput.
+func (s *TaskRunSuite) TestTaskRunWorkflow_RejectsZeroCostLimit() {
+	s.env.ExecuteWorkflow(TaskRunWorkflow, TaskRunInput{
+		TaskRunID:         "test-run-zero-cost",
+		WorkspaceID:       uuid.MustParse("11111111-1111-4111-8111-111111111111"),
+		Profile:           "code-fast",
+		DefaultMaxCostUSD: 0,
+		DefaultMaxSteps:   60,
+	})
+	s.True(s.env.IsWorkflowCompleted())
+	err := s.env.GetWorkflowError()
+	s.Error(err)
+	requireWorkflowNonRetryable(s.T(), err, "InvalidInput")
+	s.Empty(s.auditEvents.events, "an invalid budget must fail before the run starts")
+}
+
+// requireWorkflowNonRetryable asserts a non-retryable application error type.
+func requireWorkflowNonRetryable(t *testing.T, err error, wantType string) {
+	t.Helper()
+	var appErr *temporal.ApplicationError
+	if !errors.As(err, &appErr) || !appErr.NonRetryable() || appErr.Type() != wantType {
+		t.Fatalf("error = %v, want non-retryable application error %q", err, wantType)
+	}
 }
 
 func (s *TaskRunSuite) TestTaskRunWorkflow_RequiresWorkspace() {

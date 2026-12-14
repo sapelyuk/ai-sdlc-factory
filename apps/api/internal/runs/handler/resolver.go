@@ -15,6 +15,13 @@ var (
 	ErrUnknownProcess = errors.New("unknown process_name")
 )
 
+// Documented per-task budget defaults (SDLC_STATE_MACHINE.md §7). They are the
+// API-side source when the team budget lacks a positive task-level pair.
+const (
+	defaultTaskMaxCostUSD = 3.0
+	defaultTaskMaxSteps   = 60
+)
+
 // PostgresRegistryResolver resolves a team and a process by name from the
 // registry. The request carries no version, so the highest approved version is
 // chosen; when no version is approved yet the highest version overall is used.
@@ -52,10 +59,27 @@ func (r *PostgresRegistryResolver) Resolve(ctx context.Context, teamName, proces
 	for _, member := range team.Spec.Members {
 		roles = append(roles, RoleVersion{Name: member.RoleName, Version: member.RoleVersion})
 	}
+	// Project the team budget onto the run input (issue #197): the task-level
+	// pair becomes the per-task defaults, the run/day limits are carried for
+	// PR B. Missing task limits fall back to the documented defaults.
+	budget := team.Spec.Budget
+	defaultMaxCost := budget.MaxCostUSD
+	if defaultMaxCost <= 0 {
+		defaultMaxCost = defaultTaskMaxCostUSD
+	}
+	defaultMaxSteps := budget.MaxSteps
+	if defaultMaxSteps <= 0 {
+		defaultMaxSteps = defaultTaskMaxSteps
+	}
 	return ResolvedVersions{
-		TeamVersion:    team.VersionString(),
-		ProcessVersion: process.VersionString(),
-		RoleVersions:   roles,
+		TeamVersion:       team.VersionString(),
+		ProcessVersion:    process.VersionString(),
+		RoleVersions:      roles,
+		MaxCostUSD:        budget.RunMaxCostUSD,
+		MaxSteps:          budget.RunMaxSteps,
+		DayMaxCostUSD:     budget.DayMaxCostUSD,
+		DefaultMaxCostUSD: defaultMaxCost,
+		DefaultMaxSteps:   defaultMaxSteps,
 	}, nil
 }
 

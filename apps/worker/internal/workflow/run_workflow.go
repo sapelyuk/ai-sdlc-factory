@@ -79,6 +79,15 @@ type RunInput struct {
 	// FeedbackTimeout bounds how long the workflow waits for a scheduled
 	// feedback trigger. 0 uses default.
 	FeedbackTimeout time.Duration `json:"feedback_timeout,omitempty"`
+	// Budget limits projected from the team budget (issue #197). MaxCostUSD,
+	// MaxSteps and DayMaxCostUSD are the run/day limits enforced by
+	// RunWorkflow in PR B; DefaultMaxCostUSD and DefaultMaxSteps are the
+	// task-level pair forwarded to every agent child.
+	MaxCostUSD        float64 `json:"max_cost_usd,omitempty"`
+	MaxSteps          int     `json:"max_steps,omitempty"`
+	DayMaxCostUSD     float64 `json:"day_max_cost_usd,omitempty"`
+	DefaultMaxCostUSD float64 `json:"default_max_cost_usd"`
+	DefaultMaxSteps   int     `json:"default_max_steps"`
 }
 
 // RunResult is the output of RunWorkflow.
@@ -514,15 +523,26 @@ func runAgentChild(
 	// A kill propagates to this child through the context scope (not
 	// ParentClosePolicy). The DB stage_runs/task_runs rows stay "running" — a
 	// known limitation tracked in #189.
+	// The result is captured now for the run-level accumulator enforced in
+	// PR B (issue #197).
+	// Only the task-level pair is forwarded: the run/day limits of RunInput
+	// stay aggregate-only, so a child must never see the run budget as its own
+	// per-task override. The task-level pair is defined by SYSTEM_DESIGN.md §7
+	// (max_cost_usd / max_steps, task level) and
+	// packages/contracts/schemas/team.schema.json; the run/day reclassification
+	// lands in PR B (SYSTEM_DESIGN.md §11.4).
+	var result *TaskRunResult
 	return workflow.ExecuteChildWorkflow(childCtx, TaskRunWorkflow, TaskRunInput{
-		TaskRunID:       taskRunID.String(),
-		WorkspaceID:     input.WorkspaceID,
-		RunID:           runID.String(),
-		AgentID:         input.AgentID,
-		Profile:         input.Profile,
-		ProjectID:       input.ProjectID,
-		TaskDescription: input.Goal,
-	}).Get(ctx, nil)
+		TaskRunID:         taskRunID.String(),
+		WorkspaceID:       input.WorkspaceID,
+		RunID:             runID.String(),
+		AgentID:           input.AgentID,
+		Profile:           input.Profile,
+		ProjectID:         input.ProjectID,
+		TaskDescription:   input.Goal,
+		DefaultMaxCostUSD: input.DefaultMaxCostUSD,
+		DefaultMaxSteps:   input.DefaultMaxSteps,
+	}).Get(ctx, &result)
 }
 
 // ── Transition trigger ───────────────────────────────────────────
@@ -640,16 +660,26 @@ func returnToSender(
 	// A kill propagates to this rework child through the context scope (not
 	// ParentClosePolicy). The DB stage_runs/task_runs rows stay "running" — a
 	// known limitation tracked in #189.
+	// The result is captured now for the run-level accumulator enforced in
+	// PR B (issue #197).
+	// Same rule as runAgentChild: only the task-level pair is forwarded, the
+	// run/day limits stay aggregate-only. The task-level pair is defined by
+	// SYSTEM_DESIGN.md §7 (max_cost_usd / max_steps, task level) and
+	// packages/contracts/schemas/team.schema.json; the run/day reclassification
+	// lands in PR B (SYSTEM_DESIGN.md §11.4).
+	var result *TaskRunResult
 	if err := workflow.ExecuteChildWorkflow(childCtx, TaskRunWorkflow, TaskRunInput{
-		TaskRunID:        taskRunID.String(),
-		WorkspaceID:      input.WorkspaceID,
-		RunID:            runID.String(),
-		AgentID:          input.AgentID,
-		Profile:          input.Profile,
-		ProjectID:        input.ProjectID,
-		TaskDescription:  input.Goal,
-		IncomingFeedback: []string{reason},
-	}).Get(ctx, nil); err != nil {
+		TaskRunID:         taskRunID.String(),
+		WorkspaceID:       input.WorkspaceID,
+		RunID:             runID.String(),
+		AgentID:           input.AgentID,
+		Profile:           input.Profile,
+		ProjectID:         input.ProjectID,
+		TaskDescription:   input.Goal,
+		IncomingFeedback:  []string{reason},
+		DefaultMaxCostUSD: input.DefaultMaxCostUSD,
+		DefaultMaxSteps:   input.DefaultMaxSteps,
+	}).Get(ctx, &result); err != nil {
 		return fmt.Errorf("rework child %s seq %d: %w", producer, sequence, err)
 	}
 	return nil

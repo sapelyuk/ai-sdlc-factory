@@ -93,6 +93,40 @@ func TestResolver_FallsBackToHighestUnapproved(t *testing.T) {
 	}
 }
 
+func TestResolver_ProjectsTeamBudgetAndDefaults(t *testing.T) {
+	team := newTeam("core", "1.0.0", registrydomain.StatusApproved)
+	team.Spec.Budget = registrydomain.BudgetSpec{
+		MaxCostUSD: 5, MaxSteps: 100, RunMaxCostUSD: 50, RunMaxSteps: 500, DayMaxCostUSD: 200,
+	}
+	processes := &fakeProcessRepo{processes: []*registrydomain.Process{
+		newProcess("sdlc", "1.0.0", registrydomain.StatusApproved),
+	}}
+	resolver := NewRegistryResolver(&fakeTeamRepo{teams: []*registrydomain.Team{team}}, processes)
+
+	got, err := resolver.Resolve(context.Background(), "core", "sdlc")
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if got.MaxCostUSD != 50 || got.MaxSteps != 500 || got.DayMaxCostUSD != 200 {
+		t.Errorf("run/day budget = (%v, %d, %v), want (50, 500, 200)",
+			got.MaxCostUSD, got.MaxSteps, got.DayMaxCostUSD)
+	}
+	if got.DefaultMaxCostUSD != 5 || got.DefaultMaxSteps != 100 {
+		t.Errorf("task budget = (%v, %d), want (5, 100)", got.DefaultMaxCostUSD, got.DefaultMaxSteps)
+	}
+
+	// A team without a task-level pair falls back to the documented defaults.
+	team.Spec.Budget = registrydomain.BudgetSpec{}
+	got, err = resolver.Resolve(context.Background(), "core", "sdlc")
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if got.DefaultMaxCostUSD != defaultTaskMaxCostUSD || got.DefaultMaxSteps != defaultTaskMaxSteps {
+		t.Errorf("task budget defaults = (%v, %d), want (%v, %d)",
+			got.DefaultMaxCostUSD, got.DefaultMaxSteps, defaultTaskMaxCostUSD, defaultTaskMaxSteps)
+	}
+}
+
 func TestResolver_UnknownTeam(t *testing.T) {
 	resolver := NewRegistryResolver(&fakeTeamRepo{}, &fakeProcessRepo{})
 	_, err := resolver.Resolve(context.Background(), "missing", "sdlc")

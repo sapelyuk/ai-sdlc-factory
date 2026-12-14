@@ -25,6 +25,7 @@ import (
 	workeract "github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/activity"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/agent"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/audit"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/client"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/gates"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/handoff"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/runs"
@@ -94,11 +95,11 @@ type RunWorkflowSuite struct {
 	outcomeStored    string
 	outcomeFailFirst int
 	outcomeAttempts  int
-	// realChildBudgetAbort makes the registered TaskRunWorkflow child delegate
-	// to the real TaskRunWorkflow so a budget abort is produced by the real
-	// budget code (task_run_workflow.go) instead of a hand-crafted error.
-	realChildBudgetAbort bool
-	logs                 *capturingLogger
+	// realChild makes the registered TaskRunWorkflow child delegate to the
+	// real TaskRunWorkflow so the production agent path (limits, budget code,
+	// ReAct loop) is exercised instead of the hand-crafted mock (issue #197).
+	realChild bool
+	logs      *capturingLogger
 }
 
 // capturingLogger records the workflow log records so a test can assert that a
@@ -204,7 +205,7 @@ func (s *RunWorkflowSuite) SetupTest() {
 	s.outcomeStored = ""
 	s.outcomeFailFirst = 0
 	s.outcomeAttempts = 0
-	s.realChildBudgetAbort = false
+	s.realChild = false
 
 	s.registerActivities()
 	s.registerChildWorkflow()
@@ -213,13 +214,10 @@ func (s *RunWorkflowSuite) SetupTest() {
 
 func (s *RunWorkflowSuite) registerChildWorkflow() {
 	s.env.RegisterWorkflowWithOptions(func(ctx workflow.Context, in TaskRunInput) (*TaskRunResult, error) {
-		if s.realChildBudgetAbort {
-			// Delegate to the real TaskRunWorkflow so the budget abort is
-			// produced by the real budget code (task_run_workflow.go), not a
-			// hand-crafted error. DefaultMaxSteps is a fixture necessity: the
-			// budget check only runs inside the step loop and RunWorkflow does
-			// not pass a budget, so a positive limit makes the abort reachable.
-			in.DefaultMaxSteps = 5
+		if s.realChild {
+			// Delegate to the real TaskRunWorkflow so the production agent
+			// path (limit resolution, budget code, ReAct loop) is exercised.
+			// The limits come from the workflow input alone (issue #197).
 			return TaskRunWorkflow(ctx, in)
 		}
 		// childErrFrom is the 1-based child call at which the child starts
@@ -1300,26 +1298,110 @@ func (s *RunWorkflowSuite) TestAgentChildFailureWritesFailedOutcome() {
 // wrapped at run_workflow.go:361. The run is a failure and records
 // outcome='failed'.
 //
-// Variant chosen: drive the real TaskRunWorkflow child (with a positive
-// DefaultMaxSteps so the budget check is reachable) and let the real budget
-// code abort, rather than injecting a hand-crafted error. The run/day budget
-// abort is produced by ChainWorkflow under SDLCWorkflow (sdlc_workflow.go:82) —
-// a separate tree, not a child of RunWorkflow.
+// Variant chosen: drive the real TaskRunWorkflow child with the limits supplied
+// by the RunInput (issue #197) and let the real budget code abort, rather than
+// injecting a hand-crafted error. The run/day budget abort is produced by
+// ChainWorkflow under SDLCWorkflow (sdlc_workflow.go:82) — a separate tree, not
+// a child of RunWorkflow.
 func (s *RunWorkflowSuite) TestBudgetAbortWritesFailedOutcome() {
 	key := "fail-budget-1"
-	s.realChildBudgetAbort = true
+	s.realChild = true
 	s.env.RegisterActivityWithOptions(func(_ context.Context, _ agent.StepInput) (*agent.StepResult, error) {
 		return &agent.StepResult{BudgetExceeded: true, BudgetExceededReason: "max_cost_usd"}, nil
 	}, activity.RegisterOptions{Name: AgentStepActivityName})
 
+	// The limits are carried by the workflow input alone: the fixture no
+	// longer patches DefaultMaxSteps inside the child (issue #197).
 	_, err := s.runWorkflow(RunInput{
-		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "budget abort",
+		WorkspaceID:       outcomeWorkspace,
+		IdempotencyKey:    key,
+		Name:              "budget abort",
+		DefaultMaxCostUSD: 1.0,
+		DefaultMaxSteps:   5,
 	})
 	s.expectFailedRun(err, key)
 	s.Contains(err.Error(), "run: agent idea",
 		"the abort must surface at the RunWorkflow child boundary (run_workflow.go:361)")
 	s.Contains(err.Error(), "budget exceeded",
 		"the error must be the real TaskRunWorkflow budget abort")
+}
+
+// TestRunAgentChild_PassesEffectiveLimits verifies that RunWorkflow forwards
+// the task-level budget pair and nothing else: the run/day limits of RunInput
+// are aggregate-only and must not reach a child as a per-task override
+// (SYSTEM_DESIGN.md §11.4, issue #197).
+func (s *RunWorkflowSuite) TestRunAgentChild_PassesEffectiveLimits() {
+	call := 0
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.GateCheckInput) (workeract.GateCheckOutput, error) {
+		if in.GateName == "requirements_approved" {
+			call++
+			if call == 1 {
+				return workeract.GateCheckOutput{
+					Approved: false,
+					GateType: string(gates.GateTypeAuto),
+					Reason:   "needs rework",
+				}, nil
+			}
+		}
+		return workeract.GateCheckOutput{Approved: true, GateType: string(gates.GateTypeAuto)}, nil
+	}, activity.RegisterOptions{Name: GateCheckActivityName})
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:       outcomeWorkspace,
+		IdempotencyKey:    "agent-child-limits-1",
+		Name:              "agent child limits",
+		MaxCostUSD:        10.0,
+		MaxSteps:          100,
+		DayMaxCostUSD:     200.0,
+		DefaultMaxCostUSD: 3.0,
+		DefaultMaxSteps:   60,
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+
+	s.Require().NotEmpty(s.childInputs, "agent children must be started")
+	reworkSeen := false
+	for _, in := range s.childInputs {
+		// Task-level overrides stay unset: resolution falls back to the
+		// forwarded defaults, so a child never inherits the run budget.
+		s.Equal(0.0, in.MaxCostUSD, "run-level cost must not become a task override")
+		s.Equal(0, in.MaxSteps, "run-level steps must not become a task override")
+		s.Equal(3.0, in.DefaultMaxCostUSD, "default cost must be forwarded")
+		s.Equal(60, in.DefaultMaxSteps, "default steps must be forwarded")
+		if len(in.IncomingFeedback) > 0 {
+			reworkSeen = true
+		}
+	}
+	s.True(reworkSeen, "the rework child must receive the same limits")
+}
+
+// TestRunWorkflow_RealChildReachesAgentStep drives RunWorkflow with a REAL
+// TaskRunWorkflow child and a mocked AgentStep activity. It kills the
+// "max steps 0 reached" production failure: the limits arrive from the
+// RunInput and the agent step loop executes at least once (issue #197).
+func (s *RunWorkflowSuite) TestRunWorkflow_RealChildReachesAgentStep() {
+	s.contractJSON = []byte(`{"version":"1.0","states":[{"id":"idea","label":"Idea"},{"id":"research","label":"Research"}],"transitions":[{"id":"3.1","from":"idea","to":"research","initiator":"run_workflow","gate":null,"condition":"captured","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]}`)
+	s.realChild = true
+	var steps atomic.Int32
+	s.env.RegisterActivityWithOptions(func(_ context.Context, _ agent.StepInput) (*agent.StepResult, error) {
+		steps.Add(1)
+		return &agent.StepResult{
+			Usage:   client.LLMUsage{TotalCostUSD: 0.01},
+			Handoff: &handoff.HandoffPackage{Goal: "done", ContextRefs: []string{"sem://p/1"}, AcceptanceCriteria: []string{"ok"}, ExpectedOutputSchema: json.RawMessage(`{"type":"object"}`)},
+		}, nil
+	}, activity.RegisterOptions{Name: AgentStepActivityName})
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:       outcomeWorkspace,
+		IdempotencyKey:    "real-child-agent-step-1",
+		Name:              "real child reaches agent step",
+		DefaultMaxCostUSD: 3.0,
+		DefaultMaxSteps:   60,
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal("research", result.Status)
+	s.GreaterOrEqual(steps.Load(), int32(1), "at least one agent step must execute")
 }
 
 // TestGateFailureWritesFailedOutcome covers a gate activity failure (retries
