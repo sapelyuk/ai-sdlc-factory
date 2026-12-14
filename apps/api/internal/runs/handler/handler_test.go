@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 
@@ -792,6 +793,59 @@ func TestBuildSnapshot(t *testing.T) {
 	if decoded.TeamVersion != "1.2.3" || decoded.ProcessVersion != "4.5.6" || len(decoded.RoleVersions) != 1 {
 		t.Errorf("snapshot = %#v", decoded)
 	}
+}
+
+// TestBuildSnapshot_Shape pins the specs_snapshot JSON shape: exactly the
+// version fields, no budget keys. The snapshot is a contract artifact
+// (ADR-027 point 6); leaking budget fields into it would silently change the
+// pinned shape (issue #197).
+func TestBuildSnapshot_Shape(t *testing.T) {
+	snapshot, err := buildSnapshot(ResolvedVersions{
+		TeamVersion:    "1.2.3",
+		ProcessVersion: "4.5.6",
+		RoleVersions:   []RoleVersion{{Name: "dev", Version: "1.0.0"}},
+		// Budget fields are present on the resolver result but must not be
+		// serialized into the snapshot.
+		MaxCostUSD:        50.0,
+		MaxSteps:          500,
+		DayMaxCostUSD:     200.0,
+		DefaultMaxCostUSD: 5.0,
+		DefaultMaxSteps:   100,
+	})
+	if err != nil {
+		t.Fatalf("buildSnapshot: %v", err)
+	}
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(snapshot, &decoded); err != nil {
+		t.Fatalf("snapshot is not valid JSON: %v", err)
+	}
+	want := []string{"process_version", "role_versions", "team_version"}
+	if len(decoded) != len(want) {
+		t.Fatalf("snapshot keys = %v, want exactly %v", keysOf(decoded), want)
+	}
+	for _, key := range want {
+		if _, ok := decoded[key]; !ok {
+			t.Errorf("snapshot is missing key %q", key)
+		}
+	}
+	for _, key := range []string{
+		"max_cost_usd", "max_steps", "day_max_cost_usd",
+		"default_max_cost_usd", "default_max_steps",
+	} {
+		if _, ok := decoded[key]; ok {
+			t.Errorf("snapshot must not contain budget key %q", key)
+		}
+	}
+}
+
+// keysOf returns the sorted keys of a decoded JSON object.
+func keysOf(m map[string]json.RawMessage) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // --- KillRun ---
