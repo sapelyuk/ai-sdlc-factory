@@ -526,8 +526,11 @@ func runAgentChild(
 	// The result is captured now for the run-level accumulator enforced in
 	// PR B (issue #197).
 	// Only the task-level pair is forwarded: the run/day limits of RunInput
-	// stay aggregate-only (SYSTEM_DESIGN.md §11.4: task = Role.limits), so a
-	// child must never see the run budget as its own per-task override.
+	// stay aggregate-only, so a child must never see the run budget as its own
+	// per-task override. The task-level pair is defined by SYSTEM_DESIGN.md §7
+	// (max_cost_usd / max_steps, task level) and
+	// packages/contracts/schemas/team.schema.json; the run/day reclassification
+	// lands in PR B (SYSTEM_DESIGN.md §11.4).
 	var result *TaskRunResult
 	return workflow.ExecuteChildWorkflow(childCtx, TaskRunWorkflow, TaskRunInput{
 		TaskRunID:         taskRunID.String(),
@@ -660,7 +663,10 @@ func returnToSender(
 	// The result is captured now for the run-level accumulator enforced in
 	// PR B (issue #197).
 	// Same rule as runAgentChild: only the task-level pair is forwarded, the
-	// run/day limits stay aggregate-only (SYSTEM_DESIGN.md §11.4).
+	// run/day limits stay aggregate-only. The task-level pair is defined by
+	// SYSTEM_DESIGN.md §7 (max_cost_usd / max_steps, task level) and
+	// packages/contracts/schemas/team.schema.json; the run/day reclassification
+	// lands in PR B (SYSTEM_DESIGN.md §11.4).
 	var result *TaskRunResult
 	if err := workflow.ExecuteChildWorkflow(childCtx, TaskRunWorkflow, TaskRunInput{
 		TaskRunID:         taskRunID.String(),
