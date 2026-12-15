@@ -165,6 +165,14 @@ AI agents follow the same rules.
 | Agent MCP tools | `docs/architecture/MCP_TOOLS.md` |
 | Local startup | `deploy/compose/README.md` |
 
+## Diagrams (AaaC)
+
+- Architecture diagrams live in `docs/architecture/diagrams/`.
+- Mermaid is the only format: diagrams are `.md` files with fenced `mermaid` code blocks (owner ratification 2026-12-15). draw.io is legacy and MUST NOT be added.
+- To add or edit a diagram, follow the naming and rules in `docs/architecture/diagrams/README.md`.
+- If your PR changes architecture in `docs/architecture/SYSTEM_DESIGN.md`, update the affected diagram in the same PR.
+- Diagram changes are reviewed as code. Canonical rules, including document precedence, are in `docs/architecture/diagrams/README.md`.
+
 ## Naming and conventions
 
 - Service name: **`ai-sdlc-factory`**.

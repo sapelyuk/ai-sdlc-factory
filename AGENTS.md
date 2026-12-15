@@ -82,6 +82,14 @@ Conventional Commits with issue reference.
 - Root directory: `ai-sdlc-factory/`.
 - Container and Helm release prefix: `ai-sdlc-factory-*`.
 
+## Diagrams (AaaC)
+
+- Mermaid is the only format for diagrams in `docs/architecture/diagrams/`.
+- Diagrams are `.md` files with fenced `mermaid` code blocks (owner ratification 2026-12-15).
+- draw.io is legacy (touch-and-migrate) and MUST NOT be added.
+- When architecture changes in `SYSTEM_DESIGN.md`, update the affected diagram in the same PR.
+- Canonical rules and precedence (`SYSTEM_DESIGN.md` > diagram) live in `docs/architecture/diagrams/README.md`.
+
 ## Code rules
 
 1. Contracts first. OpenAPI, JSON Schema, MCP schemas, events first; then implementation.
