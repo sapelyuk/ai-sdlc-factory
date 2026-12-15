@@ -49,8 +49,9 @@ type Config struct {
 	SDLCContractPath string
 }
 
-// Default budget limits match Role.limits for backend-developer
-// (SYSTEM_DESIGN.md §7.2): max_cost_usd = 3, max_steps = 60.
+// Default budget limits are the task-level pair of the circuit breakers in
+// SDLC_STATE_MACHINE.md §7 (max_steps / max_cost_usd per TaskRun):
+// max_cost_usd = 3, max_steps = 60.
 const (
 	defaultMaxSteps   = 60
 	defaultMaxCostUSD = 3.0

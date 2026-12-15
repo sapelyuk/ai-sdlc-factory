@@ -99,7 +99,16 @@ type RunWorkflowSuite struct {
 	// real TaskRunWorkflow so the production agent path (limits, budget code,
 	// ReAct loop) is exercised instead of the hand-crafted mock (issue #197).
 	realChild bool
-	logs      *capturingLogger
+	// childResults scripts the TaskRunResult returned by the mock child, in
+	// call order (issue #197, PR B). Empty keeps the default result; the last
+	// entry repeats for later calls.
+	childResults []*TaskRunResult
+	// dayCheckOut / dayCheckErr script the BudgetDailyCheck mock and
+	// dayCheckCalls counts its invocations (issue #197, PR B).
+	dayCheckOut   *workeract.BudgetDailyCheckOutput
+	dayCheckErr   error
+	dayCheckCalls int
+	logs          *capturingLogger
 }
 
 // capturingLogger records the workflow log records so a test can assert that a
@@ -173,6 +182,13 @@ func TestAgentStatesInvariant(t *testing.T) {
 func (s *RunWorkflowSuite) SetupTest() {
 	s.logs = &capturingLogger{}
 	s.SetLogger(s.logs)
+	s.resetEnv()
+}
+
+// resetEnv creates a fresh Temporal test environment and resets the mock
+// state. The test environment executes a single workflow per instance, so a
+// test that drives two workflows calls this between them.
+func (s *RunWorkflowSuite) resetEnv() {
 	s.env = s.NewTestWorkflowEnvironment()
 	s.auditEvents = &mockAuditActivity{}
 	s.contractJSON = []byte(minimalContract)
@@ -206,6 +222,10 @@ func (s *RunWorkflowSuite) SetupTest() {
 	s.outcomeFailFirst = 0
 	s.outcomeAttempts = 0
 	s.realChild = false
+	s.childResults = nil
+	s.dayCheckOut = nil
+	s.dayCheckErr = nil
+	s.dayCheckCalls = 0
 
 	s.registerActivities()
 	s.registerChildWorkflow()
@@ -228,6 +248,13 @@ func (s *RunWorkflowSuite) registerChildWorkflow() {
 		}
 		s.childInputs = append(s.childInputs, in)
 		s.childIDs = append(s.childIDs, workflow.GetInfo(ctx).WorkflowExecution.ID)
+		if len(s.childResults) > 0 {
+			idx := len(s.childInputs) - 1
+			if idx >= len(s.childResults) {
+				idx = len(s.childResults) - 1
+			}
+			return s.childResults[idx], nil
+		}
 		return &TaskRunResult{
 			Handoff: &handoff.HandoffPackage{
 				Goal:                 "done",
@@ -350,6 +377,16 @@ func (s *RunWorkflowSuite) registerActivities() {
 	}, activity.RegisterOptions{Name: ApprovalPollActivityName})
 	s.env.RegisterActivityWithOptions(func(_ context.Context, _ workeract.ApprovalExpireInput) error { return nil }, activity.RegisterOptions{Name: ApprovalExpireActivityName})
 	s.env.RegisterActivityWithOptions(func(_ context.Context, _ workeract.ApprovalDecideInput) error { return nil }, activity.RegisterOptions{Name: ApprovalDecideActivityName})
+	s.env.RegisterActivityWithOptions(func(_ context.Context, _ workeract.BudgetDailyCheckInput) (*workeract.BudgetDailyCheckOutput, error) {
+		s.dayCheckCalls++
+		if s.dayCheckErr != nil {
+			return nil, s.dayCheckErr
+		}
+		if s.dayCheckOut != nil {
+			return s.dayCheckOut, nil
+		}
+		return &workeract.BudgetDailyCheckOutput{}, nil
+	}, activity.RegisterOptions{Name: BudgetDailyCheckActivityName})
 }
 
 func (s *RunWorkflowSuite) runWorkflow(input RunInput) (*RunResult, error) {
@@ -1290,19 +1327,19 @@ func (s *RunWorkflowSuite) TestAgentChildFailureWritesFailedOutcome() {
 	s.Contains(err.Error(), "run: agent idea")
 }
 
-// TestBudgetAbortWritesFailedOutcome exercises the real budget-abort boundary
-// that RunWorkflow actually observes. RunWorkflow's direct child is
-// TaskRunWorkflow (run_workflow.go:517, not ChainWorkflow), so a task/step
-// budget abort from #138 produced by the real TaskRunWorkflow
-// (task_run_workflow.go:306-326) surfaces at the child-workflow boundary and is
-// wrapped at run_workflow.go:361. The run is a failure and records
-// outcome='failed'.
+// TestBudgetAbortWritesFailedOutcome exercises both budget-abort boundaries
+// that RunWorkflow observes. RunWorkflow's direct child is TaskRunWorkflow
+// (run_workflow.go, not ChainWorkflow), so:
 //
-// Variant chosen: drive the real TaskRunWorkflow child with the limits supplied
-// by the RunInput (issue #197) and let the real budget code abort, rather than
-// injecting a hand-crafted error. The run/day budget abort is produced by
-// ChainWorkflow under SDLCWorkflow (sdlc_workflow.go:82) — a separate tree, not
-// a child of RunWorkflow.
+//  1. a task/step budget abort from #138 produced by the real TaskRunWorkflow
+//     (task_run_workflow.go) surfaces at the child-workflow boundary and is
+//     wrapped at the run loop. The run is a failure and records
+//     outcome='failed';
+//  2. the run-level abort (issue #197, PR B) originates inside RunWorkflow
+//     itself: the accumulator crosses MaxCostUSD between children and the
+//     state loop returns an error before the next child starts. It is audited
+//     with level=run (the task-level guard of case 1 is level=task) and also
+//     records outcome='failed'.
 func (s *RunWorkflowSuite) TestBudgetAbortWritesFailedOutcome() {
 	key := "fail-budget-1"
 	s.realChild = true
@@ -1321,9 +1358,44 @@ func (s *RunWorkflowSuite) TestBudgetAbortWritesFailedOutcome() {
 	})
 	s.expectFailedRun(err, key)
 	s.Contains(err.Error(), "run: agent idea",
-		"the abort must surface at the RunWorkflow child boundary (run_workflow.go:361)")
+		"the task-level abort must surface at the RunWorkflow child boundary")
 	s.Contains(err.Error(), "budget exceeded",
 		"the error must be the real TaskRunWorkflow budget abort")
+
+	// Case 2: run-level abort inside RunWorkflow (issue #197, PR B). A fresh
+	// environment drives the run-level accumulator past MaxCostUSD.
+	s.resetEnv()
+	s.childResults = []*TaskRunResult{
+		{TotalCostUSD: 60, Steps: 1},
+		{TotalCostUSD: 50, Steps: 1},
+	}
+	key2 := "fail-budget-run-1"
+	_, err2 := s.runWorkflow(RunInput{
+		WorkspaceID:       outcomeWorkspace,
+		IdempotencyKey:    key2,
+		Name:              "run-level budget abort",
+		MaxCostUSD:        100,
+		DefaultMaxCostUSD: 1.0,
+		DefaultMaxSteps:   5,
+	})
+	s.Require().Error(err2)
+	s.Contains(err2.Error(), "run: budget exceeded (cost 110.0000 >= 100.0000)",
+		"the abort must originate inside RunWorkflow (run-level accumulator)")
+	s.Len(s.childInputs, 2, "no third child may start after the run-level breach")
+	s.Require().Len(s.outcomeCalls, 1)
+	s.Equal(string(runs.OutcomeFailed), s.outcomeCalls[0].Outcome)
+	s.Equal(runs.RunID(outcomeWorkspace, key2), s.outcomeCalls[0].RunID)
+
+	var runLevel *audit.Event
+	for i := range s.auditEvents.events {
+		ev := s.auditEvents.events[i]
+		if ev.Action == sdkaudit.ActionBudgetExceeded && ev.Details["level"] == "run" {
+			runLevel = &ev
+		}
+	}
+	s.Require().NotNil(runLevel, "the run-level abort must be audited with level=run")
+	s.Equal(float64(110), runLevel.Details["current"])
+	s.Equal("usd", runLevel.Details["unit"])
 }
 
 // TestRunAgentChild_PassesEffectiveLimits verifies that RunWorkflow forwards

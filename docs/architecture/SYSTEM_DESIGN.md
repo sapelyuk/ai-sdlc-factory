@@ -1,6 +1,6 @@
 # AI-SDLC Platform Architecture: ai-sdlc-factory
 
-**Version 1.13 · 2026-12-08**
+**Version 1.14 · 2026-12-15**
 
 ## 0. How to read this document
 
@@ -195,7 +195,7 @@ Budgets are declared per team version (`budget` in `packages/contracts/schemas/t
 
 Run (workflow) -> StageRun -> TaskRun -> AgentStep (activity). Each AgentStep is idempotent.
 
-**Gates in production (issue #126).** When a transition declares a gate (`SDLC_STATE_MACHINE.md §4`), `SDLCWorkflow` routes the run through `ChainWorkflow`, which evaluates the gate before accepting the output as the next stage's input. A failing gate aborts the chain (audit `gate_checked` with `result=rejected|timeout`). Without a gate, the run produces its handoff directly (backward-compat).
+**Gates in production (issue #126, #169).** When a transition declares a gate (`SDLC_STATE_MACHINE.md §4`), `RunWorkflow` evaluates it via `WaitGate` (`run_workflow.go`) before applying the transition. A rejected gate keeps the run in its current state (audit `run_status_changed` with `status=stay_in_state`) and returns the notes to the producer agent as a rework child. The legacy `SDLCWorkflow` → `ChainWorkflow` path remains for direct chain executions and evaluates its own terminal gate (audit `gate_checked` with `result=rejected|timeout`).
 
 ### 8.2 Agent loop
 
@@ -368,8 +368,8 @@ When aggregating budgets, use `total_cost_usd` (real money). When displaying "ta
 **Implementation (issue #23).** Budgets are enforced at three levels:
 
 - **Step / task** — `BudgetGuard` in the Agent Runtime checks `max_cost_usd` and `max_steps` after every LLM call. At 80% it emits a `budget_warning` audit event once per threshold; at 100% the call is blocked and `TaskRunWorkflow` records `budget_exceeded` before failing the run.
-- **Run** — `ChainWorkflow` aggregates steps and cost across all `TaskRun`s of the run. Reaching `run_max_cost_usd` or `run_max_steps` aborts the chain with reason `run_budget_exceeded_cost` / `run_budget_exceeded_steps` before the next agent is started; 80% warnings are emitted once per run.
-- **Day** — the `BudgetDailyCheck` activity sums `llm_logical_calls.total_cost_usd` for the workspace's current UTC day. A workspace that already reached `day_max_cost_usd` does not start a new chain (`budget_exceeded`, level `day`); crossing 80% emits `budget_warning`.
+- **Run** — `RunWorkflow` aggregates steps and cost across ALL `TaskRun`s of the run (agent states and rework children) and aborts the run before the next child starts when `run_max_cost_usd` or `run_max_steps` is reached (`budget_exceeded`, level `run`); the abort fails the run (`runs.outcome='failed'`, ADR-027 §3). 80% warnings are emitted once per run per threshold. `ChainWorkflow` keeps the same checks, but they are chain-level: its accumulator covers the `TaskRun`s of one chain, not the whole run. Semantic change vs #138: the `run` level previously meant one chain/stage (`ChainWorkflow`); since #197 it means the whole run across all its `TaskRun`s.
+- **Day** — the `BudgetDailyCheck` activity sums `llm_logical_calls.total_cost_usd` for the workspace's current UTC day. A workspace that already reached `day_max_cost_usd` does not start new work (`budget_exceeded`, level `day`); crossing 80% emits `budget_warning` once per run. `RunWorkflow` re-checks the day budget before EVERY agent child and rework child (owner cadence decision 2026-12-14), not only at run start; `ChainWorkflow` checks once before the chain. `day_max_cost_usd = 0` disables the day axis.
 
 Month-level budgets are not implemented in v1 (M3). The kill switch (`POST /api/v1/runs/{id}/kill`) is specified in `packages/contracts/openapi/platform-api.yaml`; wiring it requires a Temporal client in the Platform API and is tracked in #137.
 
@@ -530,6 +530,7 @@ Before completing a stage (see §14.1), verify:
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.14 | 2026-12-15 | §8.1 and §11.4: gates are evaluated by `RunWorkflow` via `WaitGate`; the run-level budget is enforced by `RunWorkflow` across all `TaskRun`s of the run (chain-level checks in `ChainWorkflow` documented as such, semantic change vs #138); the day budget is re-checked before every child (#197). |
 | 1.13 | 2026-12-08 | §13: ADR registry range updated to ADR-028; version header aligned with this table (docs sync #187). |
 | 1.12 | 2026-11-12 | §7.1 and §11.4: documented team budgets and budget enforcement levels (step/task, run, day); kill switch status (#23). |
 | 1.11 | 2026-10-30 | Added ADR-024 (data-only migrations) and ADR-025 (pinning exceptions). |
