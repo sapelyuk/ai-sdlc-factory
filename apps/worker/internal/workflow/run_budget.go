@@ -44,7 +44,12 @@ func (b *runBudget) add(result *TaskRunResult) {
 // takes the feedback-deadline break path, which is a designed normal stop.
 //
 // The audit reuses the chain helpers. The chain_step field keeps its name
-// for audit schema stability and carries the state ordinal in RunWorkflow.
+// for audit schema stability. In RunWorkflow-sourced budget events it carries
+// the 1-based state ordinal (contract.Order, statemachine.go:281-289): for
+// budget_exceeded, the ordinal of the BLOCKED state; for warnings, the state
+// whose child just completed. Note the base difference from ChainWorkflow's
+// 0-based completed-step index (informational; no rename, owner decision
+// 2026-12-14).
 func (b *runBudget) checkBeforeChild(
 	ctx workflow.Context,
 	input RunInput,
@@ -118,14 +123,24 @@ func (b *runBudget) checkBeforeChild(
 
 // warn80 emits the run-level 80% warnings once per run per threshold
 // (dedup flags, mirroring #138). Called right after every accumulation. The
-// warning is skipped once the hard limit is reached, matching the chain
-// ordering where the hard stop returns before the warning.
+// warning is skipped once ANY configured hard limit is reached, matching the
+// chain ordering where the hard stop returns before the warning across both
+// axes.
 func (b *runBudget) warn80(
 	ctx workflow.Context,
 	input RunInput,
 	contract *statemachine.Contract,
 	state string,
 ) {
+	// Match the ChainWorkflow ordering across both axes: the hard stop comes
+	// first, so no 80% warning is emitted once any configured hard limit is
+	// already reached (e.g. steps breached while cost sits in the 80-100%
+	// band).
+	if (input.MaxCostUSD > 0 && b.cost >= input.MaxCostUSD) ||
+		(input.MaxSteps > 0 && b.steps >= input.MaxSteps) {
+		return
+	}
+
 	chainStep := contract.Order(state)
 	actor := sdkaudit.SystemActor("run_workflow")
 	if input.MaxCostUSD > 0 && !b.costWarned &&

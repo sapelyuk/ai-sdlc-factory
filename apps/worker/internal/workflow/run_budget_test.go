@@ -135,6 +135,42 @@ func (s *RunWorkflowSuite) TestRunBudgetExceededSteps_AbortsRun() {
 	s.Equal(float64(12), exceeded[0].Details["current"])
 }
 
+// TestRunBudgetWarn80_CrossAxisHardStopSuppressesWarnings pins the cross-axis
+// ordering of warn80 (issue #197, review round 1): once any configured hard
+// limit is reached, NO 80% warning may fire on either axis — here steps are
+// over the hard limit (12 >= 10) while cost (90) sits in the cost 80-100%
+// band, so neither the cost warning nor a steps warning is emitted. The next
+// checkBeforeChild then aborts with the steps hard stop. The existing
+// single-axis dedup behavior is pinned by TestRunBudgetWarning80_OncePerRun.
+func (s *RunWorkflowSuite) TestRunBudgetWarn80_CrossAxisHardStopSuppressesWarnings() {
+	key := "run-budget-cross-axis-1"
+	s.childResults = []*TaskRunResult{
+		{TotalCostUSD: 90, Steps: 12},
+	}
+	_, err := s.runWorkflow(RunInput{
+		WorkspaceID:       outcomeWorkspace,
+		IdempotencyKey:    key,
+		Name:              "run budget cross-axis ordering",
+		MaxCostUSD:        100,
+		MaxSteps:          10,
+		DefaultMaxCostUSD: 3,
+		DefaultMaxSteps:   60,
+	})
+	s.Require().Error(err)
+	s.Contains(err.Error(), "run: budget exceeded (steps 12 >= 10)")
+	s.Len(s.childInputs, 1, "no child may start after the steps hard stop")
+	s.expectFailedRun(err, key)
+
+	s.Empty(s.budgetWarningEvents(),
+		"no 80% warning may fire once a configured hard limit is reached")
+
+	exceeded := s.budgetExceededEvents()
+	s.Require().Len(exceeded, 1)
+	s.Equal("run", exceeded[0].Details["level"])
+	s.Equal("steps", exceeded[0].Details["unit"])
+	s.Equal(float64(12), exceeded[0].Details["current"])
+}
+
 // TestRunBudgetWarning80_OncePerRun pins the 80% warning dedup (mirroring
 // #138): each threshold fires once per run even though several children
 // cross it, and the run completes when the hard limit is not reached.
