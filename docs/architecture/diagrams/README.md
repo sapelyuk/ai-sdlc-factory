@@ -1,47 +1,48 @@
 # ai-sdlc-factory Architecture Diagrams
 
-A set of architecture diagrams in **draw.io** format (`.drawio`).
+A set of architecture diagrams in **Mermaid** format (`.md` files with fenced `mermaid` code blocks).
 
 ## Contents
 
 | File | C4 Level | Section | Description |
 |---|---|---|---|
-| `01-system-context.drawio` | Level 1 — Context | §4.1 | Platform and external systems |
-| `02-container-diagram.drawio` | Level 2 — Containers | §4.2 | Three planes and services |
-| `03-component-diagram-orchestrator.drawio` | Level 3 — Components | §8 | Internal structure of Orchestrator |
+| `01-system-context.md` | Level 1 — Context | §4.1 | Platform and external systems |
+| `02-container-diagram.md` | Level 2 — Containers | §4.2 | Three planes and services |
+| `03-component-diagram-orchestrator.md` | Level 3 — Components | §8 | Internal structure of Orchestrator |
 
-## How to open
+## Format convention (AaaC)
 
-### Option 1 — draw.io in browser
+1. Mermaid is the **only** format for diagrams in this directory (owner decision 2026-12-11).
+2. All previous `.drawio` diagrams were migrated to Mermaid in a one-time migration (#202, 2026-12-15). draw.io is **legacy**: do not add new `.drawio` files.
+3. Diagrams are stored as Markdown (`.md`) so that GitHub renders them natively; the diagram source is the fenced ` ```mermaid ` block.
 
-1. Open [app.diagrams.net](https://app.diagrams.net).
-2. `File → Open` → select the `.drawio` file.
+## How to view
+
+### Option 1 — GitHub
+
+Open the `.md` file — GitHub renders Mermaid blocks natively.
 
 ### Option 2 — VS Code
 
-1. Install the `hediet.vscode-drawio` extension.
-2. Open the `.drawio` file.
+1. Markdown preview with Mermaid support (e.g., the `Markdown Preview Mermaid Support` extension).
+2. For editing, [mermaid.live](https://mermaid.live) can be used.
 
 ## Naming
 
-`NN-<kind>-<subject>.drawio`
+`NN-<kind>-<subject>.md`
 - `NN` — sequential number (01, 02, ...)
 - `kind` ∈ {`context`, `container`, `component`, `sequence`, `deployment`, `er`}
 
 ## Rules for working with diagrams
 
 1. When updating architecture in `SYSTEM_DESIGN.md` — update the diagram **in the same PR**.
-2. Changes to `.drawio` files are reviewed as code.
+2. Changes to diagram `.md` files are reviewed as code.
 3. If a diagram contradicts `SYSTEM_DESIGN.md` — the document takes precedence.
-
-## Export for GitHub
-
-1. Open `.drawio` in draw.io.
-2. `File → Export as → SVG`.
-3. Save to `docs/architecture/diagrams/exports/<name>.svg`.
+4. New diagrams — Mermaid only (see Format convention above). Diagram CI/DSL validation is planned in #33/#34.
 
 ## Document changes
 
 | Version | Date | Changes |
 |---|---|---|
 | 1.0 | 2026-10-16 | Initial description |
+| 2.0 | 2026-12-15 | Format migration: draw.io → Mermaid (#202) |
