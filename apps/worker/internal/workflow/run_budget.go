@@ -49,7 +49,7 @@ func (b *runBudget) add(result *TaskRunResult) {
 // budget_exceeded, the ordinal of the BLOCKED state; for warnings, the state
 // whose child just completed. Note the base difference from ChainWorkflow's
 // 0-based completed-step index (informational; no rename, owner decision
-// 2026-12-14).
+// 2026-12-15).
 func (b *runBudget) checkBeforeChild(
 	ctx workflow.Context,
 	input RunInput,
