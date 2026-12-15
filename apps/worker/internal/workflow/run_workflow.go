@@ -81,7 +81,8 @@ type RunInput struct {
 	FeedbackTimeout time.Duration `json:"feedback_timeout,omitempty"`
 	// Budget limits projected from the team budget (issue #197). MaxCostUSD,
 	// MaxSteps and DayMaxCostUSD are the run/day limits enforced by
-	// RunWorkflow in PR B; DefaultMaxCostUSD and DefaultMaxSteps are the
+	// RunWorkflow across all children of the run (issue #197); 0 disables the
+	// respective axis. DefaultMaxCostUSD and DefaultMaxSteps are the
 	// task-level pair forwarded to every agent child.
 	MaxCostUSD        float64 `json:"max_cost_usd,omitempty"`
 	MaxSteps          int     `json:"max_steps,omitempty"`
@@ -341,6 +342,10 @@ func runStateLoop(
 	var gateSignals ApprovalSignalBuffer
 	sigCh := workflow.GetSignalChannel(ctx, TransitionRequestSignalName)
 
+	// Run-level budget accumulator (issue #197, PR B): pure workflow state,
+	// rebuilt from child results on replay.
+	var budget runBudget
+
 	// ── 5. State-machine loop ──────────────────────────────────────
 stateLoop:
 	for {
@@ -366,9 +371,19 @@ stateLoop:
 
 		// Run agent child for agent states.
 		if agentStates[current] {
-			if err := runAgentChild(ctx, input, runID, current, stageRunID); err != nil {
+			// Budget gate before the child (issue #197, PR B): run-level
+			// hard stop and the day-level check. A breach returns an error —
+			// never the feedback-deadline break path — so the run maps to
+			// runs.outcome='failed' (ADR-027 §3).
+			if err := budget.checkBeforeChild(ctx, input, contract, current); err != nil {
+				return nil, err
+			}
+			result, err := runAgentChild(ctx, input, runID, current, stageRunID)
+			if err != nil {
 				return nil, fmt.Errorf("run: agent %s: %w", current, err)
 			}
+			budget.add(result)
+			budget.warn80(ctx, input, contract, current)
 		}
 
 		// Wait for external evidence or scheduled trigger.
@@ -416,7 +431,7 @@ stateLoop:
 					resolveActor(t, input), outcome.Reason, sequence)
 				if outcome.Rejected && t.Error.Escalation == statemachine.EscalationNone {
 					if err := returnToSender(ctx, input, runID, current, contract,
-						outcome.Reason, sequence); err != nil {
+						outcome.Reason, sequence, &budget); err != nil {
 						return nil, fmt.Errorf("run: return to sender %s: %w", current, err)
 					}
 				}
@@ -506,14 +521,16 @@ func ensureStageRun(
 
 // ── Agent child ──────────────────────────────────────────────────
 
-// runAgentChild starts a child TaskRunWorkflow for an agent state.
+// runAgentChild starts a child TaskRunWorkflow for an agent state and returns
+// its result so the caller can fold its cost and steps into the run-level
+// accumulator (issue #197, PR B).
 func runAgentChild(
 	ctx workflow.Context,
 	input RunInput,
 	runID uuid.UUID,
 	state string,
 	stageRunID uuid.UUID,
-) error {
+) (*TaskRunResult, error) {
 	taskRunID := uuid.NewSHA1(uuid.NameSpaceURL,
 		[]byte(fmt.Sprintf("ai-sdlc-factory:task:%s:%s", runID, state)))
 
@@ -523,16 +540,14 @@ func runAgentChild(
 	// A kill propagates to this child through the context scope (not
 	// ParentClosePolicy). The DB stage_runs/task_runs rows stay "running" — a
 	// known limitation tracked in #189.
-	// The result is captured now for the run-level accumulator enforced in
-	// PR B (issue #197).
 	// Only the task-level pair is forwarded: the run/day limits of RunInput
 	// stay aggregate-only, so a child must never see the run budget as its own
 	// per-task override. The task-level pair is defined by SYSTEM_DESIGN.md §7
 	// (max_cost_usd / max_steps, task level) and
-	// packages/contracts/schemas/team.schema.json; the run/day reclassification
-	// lands in PR B (SYSTEM_DESIGN.md §11.4).
+	// packages/contracts/schemas/team.schema.json; the run/day enforcement is
+	// in RunWorkflow (SYSTEM_DESIGN.md §11.4).
 	var result *TaskRunResult
-	return workflow.ExecuteChildWorkflow(childCtx, TaskRunWorkflow, TaskRunInput{
+	if err := workflow.ExecuteChildWorkflow(childCtx, TaskRunWorkflow, TaskRunInput{
 		TaskRunID:         taskRunID.String(),
 		WorkspaceID:       input.WorkspaceID,
 		RunID:             runID.String(),
@@ -542,7 +557,10 @@ func runAgentChild(
 		TaskDescription:   input.Goal,
 		DefaultMaxCostUSD: input.DefaultMaxCostUSD,
 		DefaultMaxSteps:   input.DefaultMaxSteps,
-	}).Get(ctx, &result)
+	}).Get(ctx, &result); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // ── Transition trigger ───────────────────────────────────────────
@@ -641,10 +659,17 @@ func returnToSender(
 	contract *statemachine.Contract,
 	reason string,
 	sequence int64,
+	budget *runBudget,
 ) error {
 	producer, ok := producerState(contract, reviewState)
 	if !ok || !agentStates[producer] {
 		return nil
+	}
+	// Budget gate before the rework child (issue #197, PR B): a rework child
+	// counts toward the run budget like any other child. A breach returns an
+	// error so the run fails (runs.outcome='failed', ADR-027 §3).
+	if err := budget.checkBeforeChild(ctx, input, contract, producer); err != nil {
+		return err
 	}
 	// The sequence makes the rework child unique per rejection, so a second
 	// rejection of the same review does not collide with the first child's
@@ -660,13 +685,11 @@ func returnToSender(
 	// A kill propagates to this rework child through the context scope (not
 	// ParentClosePolicy). The DB stage_runs/task_runs rows stay "running" — a
 	// known limitation tracked in #189.
-	// The result is captured now for the run-level accumulator enforced in
-	// PR B (issue #197).
 	// Same rule as runAgentChild: only the task-level pair is forwarded, the
 	// run/day limits stay aggregate-only. The task-level pair is defined by
 	// SYSTEM_DESIGN.md §7 (max_cost_usd / max_steps, task level) and
-	// packages/contracts/schemas/team.schema.json; the run/day reclassification
-	// lands in PR B (SYSTEM_DESIGN.md §11.4).
+	// packages/contracts/schemas/team.schema.json; the run/day enforcement is
+	// in RunWorkflow (SYSTEM_DESIGN.md §11.4).
 	var result *TaskRunResult
 	if err := workflow.ExecuteChildWorkflow(childCtx, TaskRunWorkflow, TaskRunInput{
 		TaskRunID:         taskRunID.String(),
@@ -682,6 +705,9 @@ func returnToSender(
 	}).Get(ctx, &result); err != nil {
 		return fmt.Errorf("rework child %s seq %d: %w", producer, sequence, err)
 	}
+	// The rework child's cost and steps count toward the run budget.
+	budget.add(result)
+	budget.warn80(ctx, input, contract, producer)
 	return nil
 }
 

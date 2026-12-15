@@ -1,6 +1,6 @@
 # SDLC State Machine — ai-sdlc-factory
 
-**Version 1.4 · 03.12.2026**
+**Version 1.7 · 15.12.2026**
 
 ## 1. Overview
 
@@ -104,7 +104,7 @@ the run to a human, per section 6). The machine-readable form encodes them as
 | `kb_published` | agent_review | Diagram → KB | Validator + review |
 | `semantic_valid` | auto | All SLPr/AM changes | Inference rules §7 |
 
-Implementation: `SDLCWorkflow` → `ChainWorkflow` → `WaitGate` (issue #126, #20; `SYSTEM_DESIGN.md §8.1`).
+Implementation: `RunWorkflow` evaluates the gate via `WaitGate` (`run_workflow.go`) before applying the transition; a rejection keeps the run in the current state (`stay_in_state`) and starts a rework child for the producer agent (issue #126, #20, #169; `SYSTEM_DESIGN.md §8.1`).
 
 ## 5. Blocking conditions
 
@@ -197,11 +197,17 @@ conflict fails the workflow and is escalated to a human (issue #40).
   feedback-timeout exit (the Monitoring → Research loop stopping at its deadline,
   §7) is a designed normal stop, not an escalation failure, so it is recorded as
   `succeeded`. The outcome write never changes `runs.status`.
+- A run-level or day-level budget abort in `RunWorkflow` (issue #197) is a
+  failure exit: the abort error maps to `runs.outcome='failed'` (ADR-027 §3
+  invariant). It happens before the next child starts and is audited as
+  `budget_exceeded` (level `run` or `day`); it is distinct from the
+  feedback-timeout stop above, which remains `succeeded`.
 
 ## Document changes
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.7 | 15.12.2026 | Section 4: gate implementation is the `RunWorkflow` → `WaitGate` path (`run_workflow.go`); section 10: a run/day budget abort maps to `runs.outcome='failed'` (#197, ADR-027 §3). |
 | 1.6 | 13.12.2026 | Section 10: outcome write invariant (no close while the outcome is unapplied, uncapped bounded-backoff retries, guard rejection is first-writer-wins); feedback-timeout exit recorded as `succeeded` (#190, ADR-027 §3). |
 | 1.5 | 12.12.2026 | Section 10: `runs.outcome` terminal write on completion/failure (#190, ADR-027 §3). |
 | 1.4 | 03.12.2026 | Section 10: bounded conflict re-reads, one-based transition sequence, stay_in_state records; section 7: max_conflict_rereads breaker and non-escalating deadline/rejection semantics (ADR-027) |
