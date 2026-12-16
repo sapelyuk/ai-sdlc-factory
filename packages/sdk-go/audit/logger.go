@@ -52,6 +52,7 @@ const (
 	ActionHandoffRejected  = "handoff_rejected"
 	ActionChainAborted     = "chain_aborted"
 	ActionApprovalDecided  = "approval_decided"
+	ActionApprovalExpired  = "approval_expired"
 	ActionGateChecked      = "gate_checked"
 	ActionBudgetWarning    = "budget_warning"
 	ActionBudgetExceeded   = "budget_exceeded"

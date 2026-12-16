@@ -97,6 +97,24 @@ func (m *mockApprovalRepo) Reject(_ context.Context, id uuid.UUID, decidedBy uui
 	return nil
 }
 
+func (m *mockApprovalRepo) ExpirePendingByRun(_ context.Context, runID uuid.UUID) ([]*domain.ExpiredApproval, error) {
+	var out []*domain.ExpiredApproval
+	for _, r := range m.items {
+		if r.RunID == nil || *r.RunID != runID || r.Status != domain.StatusPending {
+			continue
+		}
+		r.Status = domain.StatusExpired
+		out = append(out, &domain.ExpiredApproval{
+			ID:          r.ID,
+			WorkflowID:  r.WorkflowID,
+			GateName:    r.GateName,
+			RequestedBy: r.RequestedBy,
+			RiskLevel:   r.RiskLevel,
+		})
+	}
+	return out, nil
+}
+
 var _ repository.ApprovalRepository = (*mockApprovalRepo)(nil)
 
 // --- Handler tests ---
@@ -569,6 +587,9 @@ func (e *errApprovalRepo) Approve(_ context.Context, _ uuid.UUID, _ uuid.UUID, _
 }
 func (e *errApprovalRepo) Reject(_ context.Context, _ uuid.UUID, _ uuid.UUID, _ string) error {
 	return errors.New("db connection lost")
+}
+func (e *errApprovalRepo) ExpirePendingByRun(_ context.Context, _ uuid.UUID) ([]*domain.ExpiredApproval, error) {
+	return nil, errors.New("db connection lost")
 }
 
 var _ repository.ApprovalRepository = (*errApprovalRepo)(nil)
