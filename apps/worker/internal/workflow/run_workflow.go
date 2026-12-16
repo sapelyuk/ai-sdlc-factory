@@ -161,8 +161,10 @@ var outcomeActivityOptions = workflow.ActivityOptions{
 // recorded through a disconnected context (ADR-028 §5).
 //
 // The terminal outcome of the run is written here as well (ADR-027 point 3):
-// 'succeeded' when the body completes, 'failed' when it returns an error,
-// 'cancelled' when the run is killed. The write never touches runs.status.
+// 'succeeded' when the body completes, 'failed' when it returns an error or
+// panics (the body coroutine records 'failed' via a deferred recover before
+// re-panicking), 'cancelled' when the run is killed. The write never touches
+// runs.status.
 func RunWorkflow(ctx workflow.Context, input RunInput) (*RunResult, error) {
 	ctx = workflow.WithActivityOptions(ctx, runActivityOptions)
 
@@ -177,6 +179,20 @@ func RunWorkflow(ctx workflow.Context, input RunInput) (*RunResult, error) {
 
 	bodyDone := workflow.NewBufferedChannel(ctx, 1)
 	workflow.Go(ctx, func(gctx workflow.Context) {
+		// Panic guard (issue #198): a panic anywhere in the body would
+		// otherwise propagate to Temporal with runs.outcome still 'running'.
+		// Record 'failed' through the same recordOutcome writer before the
+		// re-panic. recordOutcome uses a disconnected context and awaits the
+		// activity, so the write survives the unwinding and lands while the
+		// execution is still open in the history; replay matches the same
+		// activity call deterministically (no time/rand/uuid.New*). The panic
+		// value is re-panicked unchanged, preserving Temporal panic semantics.
+		defer func() {
+			if r := recover(); r != nil {
+				recordOutcome(gctx, input.WorkspaceID, runID, runs.OutcomeFailed)
+				panic(r)
+			}
+		}()
 		result, err := runWorkflowBody(gctx, input, runID)
 		bodyDone.Send(gctx, runLoopResult{result: result, err: err})
 	})
@@ -269,8 +285,8 @@ func isWorkflowCanceled(ctx workflow.Context) bool {
 
 // recordOutcome writes the terminal runs.outcome of a run: 'cancelled' after a
 // kill (ADR-028 §5), 'succeeded' on normal completion, 'failed' when the body
-// returned an error (ADR-027 point 3). It is the only outcome writer and it
-// always goes through the guarded UpdateRunOutcome activity, so:
+// returned an error or panicked (ADR-027 point 3). It is the only outcome
+// writer and it always goes through the guarded UpdateRunOutcome activity, so:
 //   - runs.status is never touched (ADR-027 point 1);
 //   - the first terminal outcome wins: the store guard is
 //     WHERE outcome = 'running', so a losing writer affects 0 rows and the

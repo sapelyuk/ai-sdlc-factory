@@ -512,10 +512,11 @@ that does not match the executed transition.
    ADR-028 §5).
    `RunWorkflow` writes the terminal outcome on every exit path: `succeeded`
    when the run body completes normally and `failed` when it returns an error
-   (issue #190). Every write goes through the same `UpdateRunOutcome` activity
-   and the same guard, `WHERE id = $1 AND outcome = 'running'`, so the first
-   terminal outcome wins and a later writer affects zero rows — it must then
-   log the rejection and not retry, because a terminal outcome is immutable.
+   (issue #190) or panics (issue #198). Every write goes through the same
+   `UpdateRunOutcome` activity and the same guard, `WHERE id = $1 AND outcome =
+   'running'`, so the first terminal outcome wins and a later writer affects
+   zero rows — it must then log the rejection and not retry, because a
+   terminal outcome is immutable.
    The write never touches `runs.status` and is awaited before `RunWorkflow`
    returns, while the execution is still open, so the kill endpoint's
    `outcome != 'running'` pre-check cannot observe a stale `running` for a run
@@ -528,6 +529,15 @@ that does not match the executed transition.
    and is not an error; only a non-retryable validation error, which can never
    be applied, is logged. This supersedes the 3-attempt-then-swallow policy of
    PR #192 for the shared writer.
+   Panic handling (issue #198): the body coroutine wraps its work in a deferred
+   `recover` that records `failed` through the same `recordOutcome` writer
+   before re-panicking unchanged, so Temporal's workflow-task failure semantics
+   are preserved. The writer's disconnected context and awaited activity keep
+   the write alive through the panic unwinding while the execution is still
+   open in the history; the recover and the outcome activity call replay
+   deterministically from history. If the kill already recorded `cancelled`,
+   the store guard rejects the `failed` write, `recordOutcome` logs the
+   rejection (`Applied == false`) and the re-panic proceeds unchanged.
 4. **Transition history comes from the audit log.** Every accepted transition
    writes an `audit_log` row with action `run_status_changed` and details
    `{run_id, stage_run_id, from, to, actor, gate, reason}`, aligned with the
@@ -650,6 +660,7 @@ The platform has no REST endpoint for listing runs or recording state transition
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.17 | 16.12.2026 | ADR-027 §3: panic handling — a deferred `recover` in the `RunWorkflow` body coroutine records `failed` through the same guarded `recordOutcome` writer on a disconnected context before re-panicking unchanged; replay is deterministic; if the kill already recorded `cancelled`, the store guard rejects the `failed` write and the re-panic proceeds (issue #198). |
 | 1.16 | 13.12.2026 | ADR-027 §3: the terminal-outcome write is awaited with uncapped, bounded-backoff retries — `RunWorkflow` (and the kill path) does not close while the outcome is unapplied; a guard rejection is first-writer-wins and not an error. Supersedes PR #192's 3-attempt swallow for the shared writer (issue #190). |
 | 1.15 | 12.12.2026 | ADR-027 §3: `RunWorkflow` writes the terminal outcome on every exit path — `succeeded` on normal completion, `failed` on failure completion (issue #190), through the same `UpdateRunOutcome` activity and `WHERE outcome = 'running'` guard, awaited before the workflow returns; synced SDLC_STATE_MACHINE.md §10. |
 | 1.14 | 08.12.2026 | ADR-028 §5: kill switch design (Option A — `CancelWorkflow` + `UpdateRunOutcome`, 202/409/503, audit-before-cancel, known limitations, two-PR plan, `TEMPORAL_HOST`/default namespace); ADR-027 §3: the workflow also writes `cancelled` on kill. |

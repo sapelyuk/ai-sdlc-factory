@@ -17,9 +17,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/suite"
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 
 	workeract "github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/activity"
@@ -1727,4 +1729,143 @@ func (s *RunWorkflowSuite) TestOutcomeWriteRetriedUntilAppliedUnderPersistentDBF
 		"the write must be applied on a later attempt, not the recovery attempt")
 	s.False(s.logs.has("error", "record run outcome failed"),
 		"a retryable database error must not be logged as a lost outcome")
+}
+
+// ── Panic path (ADR-027 point 3, #198) ────────────────────────────
+
+// panicOnActivityInterceptor panics inside the workflow coroutine the first
+// time the workflow schedules the named activity. It simulates a workflow-code
+// panic at a deterministic point without adding a production test hook: the
+// panic happens on the body coroutine, exactly like a nil dereference or a bad
+// type assertion would.
+type panicOnActivityInterceptor struct {
+	interceptor.WorkerInterceptorBase
+	activityName string
+	value        any
+	once         atomic.Bool
+}
+
+func (i *panicOnActivityInterceptor) InterceptWorkflow(
+	_ workflow.Context,
+	next interceptor.WorkflowInboundInterceptor,
+) interceptor.WorkflowInboundInterceptor {
+	return &panicOnActivityInbound{
+		WorkflowInboundInterceptorBase: interceptor.WorkflowInboundInterceptorBase{Next: next},
+		parent:                         i,
+	}
+}
+
+type panicOnActivityInbound struct {
+	interceptor.WorkflowInboundInterceptorBase
+	parent *panicOnActivityInterceptor
+}
+
+func (i *panicOnActivityInbound) Init(outbound interceptor.WorkflowOutboundInterceptor) error {
+	return i.Next.Init(&panicOnActivityOutbound{
+		WorkflowOutboundInterceptorBase: interceptor.WorkflowOutboundInterceptorBase{Next: outbound},
+		parent:                          i.parent,
+	})
+}
+
+type panicOnActivityOutbound struct {
+	interceptor.WorkflowOutboundInterceptorBase
+	parent *panicOnActivityInterceptor
+}
+
+func (i *panicOnActivityOutbound) ExecuteActivity(
+	ctx workflow.Context,
+	activityType string,
+	args ...interface{},
+) workflow.Future {
+	if activityType == i.parent.activityName && i.parent.once.CompareAndSwap(false, true) {
+		panic(i.parent.value)
+	}
+	return i.Next.ExecuteActivity(ctx, activityType, args...)
+}
+
+// panicOnActivity installs the interceptor on the test environment.
+func (s *RunWorkflowSuite) panicOnActivity(activityName string, value any) {
+	s.env.SetWorkerOptions(worker.Options{
+		Interceptors: []interceptor.WorkerInterceptor{
+			&panicOnActivityInterceptor{activityName: activityName, value: value},
+		},
+	})
+}
+
+// TestPanicInBodyWritesFailedOutcome pins the #198 panic path: a panic inside
+// the RunWorkflow body coroutine records runs.outcome='failed' through the
+// existing recordOutcome writer before the workflow task fails, and the panic
+// value is re-panicked unchanged.
+func (s *RunWorkflowSuite) TestPanicInBodyWritesFailedOutcome() {
+	key := "panic-body-1"
+	panicValue := errors.New("boom: workflow body panic")
+	s.panicOnActivity(UpdateRunStatusActivityName, panicValue)
+
+	_, err := s.runWorkflow(RunInput{
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "panic path",
+	})
+
+	s.Require().True(s.env.IsWorkflowCompleted(), "the workflow task must fail visibly")
+	s.Require().Error(err, "the re-panic must fail the workflow")
+	s.Contains(err.Error(), panicValue.Error(), "the panic value must be re-panicked unchanged")
+	s.False(temporal.IsCanceledError(err), "a panic is not a cancellation")
+	s.expectTerminalOutcome(key, runs.OutcomeFailed)
+	s.False(s.logs.has("info", "run outcome not applied"))
+	s.False(s.logs.has("error", "record run outcome failed"))
+}
+
+// TestPanicOutcomeGuardRejectedAfterCancel pins the kill-path interaction from
+// #198: the kill already recorded 'cancelled', so the store guard
+// (WHERE outcome='running', first writer wins) rejects the panic path's
+// 'failed' write. recordOutcome logs Applied=false at info and the re-panic
+// proceeds unchanged.
+func (s *RunWorkflowSuite) TestPanicOutcomeGuardRejectedAfterCancel() {
+	key := "panic-guard-cancelled-1"
+	s.outcomeApplied = false
+	s.outcomeStored = string(runs.OutcomeCancelled)
+	panicValue := errors.New("boom after cancel")
+	s.panicOnActivity(UpdateRunStatusActivityName, panicValue)
+
+	_, err := s.runWorkflow(RunInput{
+		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "panic after cancel",
+	})
+
+	s.Require().True(s.env.IsWorkflowCompleted(), "the workflow task must fail visibly")
+	s.Require().Error(err, "the guard rejection must not swallow the panic")
+	s.Contains(err.Error(), panicValue.Error(), "the re-panic must proceed unchanged")
+	s.False(temporal.IsCanceledError(err), "a panic is not a cancellation")
+	s.Require().Len(s.outcomeCalls, 1, "the panic path must attempt exactly one outcome write")
+	s.Equal(runs.RunID(outcomeWorkspace, key), s.outcomeCalls[0].RunID)
+	s.Equal(string(runs.OutcomeFailed), s.outcomeCalls[0].Outcome)
+	s.True(s.logs.has("info", "run outcome not applied"),
+		"a guard rejection must be logged at info")
+	s.False(s.logs.has("error", "record run outcome failed"),
+		"a guard rejection is not a lost outcome")
+}
+
+// TestPanicOutcomeDeterministicAcrossExecutions pins that the panic path adds
+// no non-determinism: two fresh executions with the same input derive the same
+// run id, schedule the same single outcome write and surface the same panic
+// error. On replay the deferred recover and the recordOutcome activity call
+// replay from history without any time/rand/uuid.New*.
+func (s *RunWorkflowSuite) TestPanicOutcomeDeterministicAcrossExecutions() {
+	key := "panic-deterministic-1"
+	panicValue := errors.New("deterministic boom")
+
+	runOnce := func() (workeract.UpdateRunOutcomeInput, string) {
+		s.resetEnv()
+		s.panicOnActivity(UpdateRunStatusActivityName, panicValue)
+		_, err := s.runWorkflow(RunInput{
+			WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "deterministic panic",
+		})
+		s.Require().Error(err)
+		s.Require().Len(s.outcomeCalls, 1)
+		return s.outcomeCalls[0], err.Error()
+	}
+
+	firstCall, firstErr := runOnce()
+	secondCall, secondErr := runOnce()
+
+	s.Equal(firstCall, secondCall, "the outcome write must be identical across executions")
+	s.Equal(firstErr, secondErr, "the panic error must be identical across executions")
 }
