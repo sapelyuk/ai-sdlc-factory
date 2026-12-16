@@ -81,7 +81,7 @@ func newRunsRouter(t *testing.T, repo stubRunRepo) (*Router, *iam.JWTService, st
 	if err != nil {
 		t.Fatalf("LoadFile: %v", err)
 	}
-	runsHandler := runapi.NewRunHandler(repo, stubClientProvider{}, stubRegistryResolver{}, contract, "ai-sdlc-factory", sdkaudit.Nop())
+	runsHandler := runapi.NewRunHandler(repo, stubClientProvider{}, stubRegistryResolver{}, contract, "ai-sdlc-factory", sdkaudit.Nop(), nil)
 
 	jwtService := iam.NewJWTService("test-secret", 24*time.Hour)
 	cfg := &config.Config{AllowLegacyAuth: false}

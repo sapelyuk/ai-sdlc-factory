@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -16,6 +17,8 @@ import (
 	temporalclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 
+	approvalsdomain "github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/approvals/domain"
+	approvalsrepository "github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/approvals/repository"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/identity"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs/domain"
@@ -46,6 +49,12 @@ type WorkflowClient interface {
 // ClientProvider returns the (lazily dialed) Temporal client.
 type ClientProvider interface {
 	Get() (WorkflowClient, error)
+}
+
+// ApprovalExpirer expires the pending approvals of a killed run (ADR-028 §5).
+// It is satisfied by the approvals repository; tests provide a fake.
+type ApprovalExpirer interface {
+	ExpirePendingByRun(ctx context.Context, runID uuid.UUID) ([]*approvalsdomain.ExpiredApproval, error)
 }
 
 // RegistryResolver resolves the pinned team/process versions a run executes
@@ -82,6 +91,7 @@ type RunHandler struct {
 	contract  *statemachine.Contract
 	taskQueue string
 	auditor   sdkaudit.Auditor
+	approvals ApprovalExpirer
 }
 
 // NewRunHandler creates the handler.
@@ -92,6 +102,7 @@ func NewRunHandler(
 	contract *statemachine.Contract,
 	taskQueue string,
 	auditor sdkaudit.Auditor,
+	approvals ApprovalExpirer,
 ) *RunHandler {
 	return &RunHandler{
 		repo:      repo,
@@ -100,6 +111,7 @@ func NewRunHandler(
 		contract:  contract,
 		taskQueue: taskQueue,
 		auditor:   auditor,
+		approvals: approvals,
 	}
 }
 
@@ -441,10 +453,47 @@ func (h *RunHandler) KillRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "failed to cancel the run workflow")
 		return
 	}
+	// Expiry runs only after the cancel succeeded: a failed kill must not strip
+	// the gates of a still-live run (ADR-028 §5). A repeated kill during the
+	// terminating window re-runs the same idempotent expiry (pending-only).
+	h.expireRunApprovals(r.Context(), id, workspaceID, actor)
 	writeJSON(w, http.StatusAccepted, domain.KillAccepted{
 		Status: "terminating",
 		RunID:  id,
 	})
+}
+
+// expireRunApprovals expires the pending approvals of a killed run and appends
+// one approval_expired audit event per expired row. It follows the
+// approvals-repository audit precedent: the audit is appended after the expiry
+// transaction commits. It is not fail-closed (unlike the run_killed audit
+// before the cancel): the kill already happened, so failures are logged and the
+// 202 response is preserved.
+func (h *RunHandler) expireRunApprovals(ctx context.Context, runID, workspaceID uuid.UUID, killedBy string) {
+	if h.approvals == nil {
+		return
+	}
+	expired, err := h.approvals.ExpirePendingByRun(ctx, runID)
+	if err != nil {
+		slog.Error("failed to expire pending approvals for killed run", "run_id", runID, "error", err)
+		return
+	}
+	for _, row := range expired {
+		event := approvalsrepository.ExpiredEvent(approvalsrepository.ExpiredRecord{
+			WorkspaceID: workspaceID,
+			ApprovalID:  row.ID,
+			RunID:       runID,
+			WorkflowID:  row.WorkflowID,
+			GateName:    row.GateName,
+			RequestedBy: row.RequestedBy,
+			RiskLevel:   row.RiskLevel,
+			KilledBy:    killedBy,
+		})
+		if err := h.auditor.Log(ctx, event); err != nil {
+			slog.Error("failed to record approval_expired audit event",
+				"approval_id", row.ID, "run_id", runID, "error", err)
+		}
+	}
 }
 
 // validateTransition validates the body fields of a transition request.

@@ -19,6 +19,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	temporalclient "go.temporal.io/sdk/client"
 
+	approvalsdomain "github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/approvals/domain"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/identity"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs/domain"
@@ -129,6 +130,69 @@ func (r *fakeResolver) Resolve(context.Context, string, string) (ResolvedVersion
 	return r.versions, r.err
 }
 
+// fakeApprovalRow mirrors the approvals row subset the kill expiry touches.
+type fakeApprovalRow struct {
+	id          uuid.UUID
+	runID       uuid.UUID
+	workflowID  string
+	gateName    string
+	requestedBy uuid.UUID
+	riskLevel   string
+	status      string
+}
+
+// fakeApprovalExpirer mirrors ExpirePendingByRun: only pending rows of the run
+// transition to expired and are returned; every other row is untouched.
+type fakeApprovalExpirer struct {
+	rows      []*fakeApprovalRow
+	err       error
+	calls     int
+	lastRunID uuid.UUID
+	onExpire  func()
+}
+
+func (f *fakeApprovalExpirer) ExpirePendingByRun(_ context.Context, runID uuid.UUID) ([]*approvalsdomain.ExpiredApproval, error) {
+	f.calls++
+	f.lastRunID = runID
+	if f.onExpire != nil {
+		f.onExpire()
+	}
+	if f.err != nil {
+		return nil, f.err
+	}
+	var out []*approvalsdomain.ExpiredApproval
+	for _, row := range f.rows {
+		if row.runID != runID || row.status != "pending" {
+			continue
+		}
+		row.status = "expired"
+		out = append(out, &approvalsdomain.ExpiredApproval{
+			ID:          row.id,
+			WorkflowID:  row.workflowID,
+			GateName:    row.gateName,
+			RequestedBy: row.requestedBy,
+			RiskLevel:   row.riskLevel,
+		})
+	}
+	return out, nil
+}
+
+// failActionAuditor forwards every event to inner except the configured action,
+// which fails; it proves the approval_expired audit is not fail-closed.
+type failActionAuditor struct {
+	inner      sdkaudit.Auditor
+	failAction string
+	failed     bool
+}
+
+func (a *failActionAuditor) Log(ctx context.Context, ev sdkaudit.Event) error {
+	if ev.Action == a.failAction {
+		a.failed = true
+		return errors.New("audit sink down")
+	}
+	return a.inner.Log(ctx, ev)
+}
+
 // --- helpers ---
 
 func loadTestContract(t *testing.T) *statemachine.Contract {
@@ -149,6 +213,11 @@ func loadTestContract(t *testing.T) *statemachine.Contract {
 // handler appended (action, idempotency key, actor, details) without a database.
 func newHandlerWithAudit(t *testing.T, repo *fakeRepo, wf *fakeWorkflow, provider *fakeProvider, resolver *fakeResolver) (*RunHandler, *statemachine.Contract, *sdkaudit.MemoryStore) {
 	t.Helper()
+	return newHandlerWithAuditAndApprovals(t, repo, wf, provider, resolver, &fakeApprovalExpirer{})
+}
+
+func newHandlerWithAuditAndApprovals(t *testing.T, repo *fakeRepo, wf *fakeWorkflow, provider *fakeProvider, resolver *fakeResolver, approvals ApprovalExpirer) (*RunHandler, *statemachine.Contract, *sdkaudit.MemoryStore) {
+	t.Helper()
 	contract := loadTestContract(t)
 	if provider == nil {
 		provider = &fakeProvider{client: wf}
@@ -158,7 +227,7 @@ func newHandlerWithAudit(t *testing.T, repo *fakeRepo, wf *fakeWorkflow, provide
 	}
 	auditStore := &sdkaudit.MemoryStore{}
 	return NewRunHandler(repo, provider, resolver, contract, "ai-sdlc-factory",
-		sdkaudit.NewLoggerWithStore(auditStore)), contract, auditStore
+		sdkaudit.NewLoggerWithStore(auditStore), approvals), contract, auditStore
 }
 
 func newHandler(t *testing.T, repo *fakeRepo, wf *fakeWorkflow, provider *fakeProvider, resolver *fakeResolver) (*RunHandler, *statemachine.Contract) {
@@ -617,7 +686,7 @@ func TestTransitionContractParity(t *testing.T) {
 			detail := &domain.RunDetail{Run: domain.Run{ID: uuid.New(), Status: tr.From, Outcome: "running"}}
 			repo := &fakeRepo{detail: detail}
 			wf := &fakeWorkflow{}
-			h := NewRunHandler(repo, &fakeProvider{client: wf}, &fakeResolver{}, contract, "q", sdkaudit.Nop())
+			h := NewRunHandler(repo, &fakeProvider{client: wf}, &fakeResolver{}, contract, "q", sdkaudit.Nop(), nil)
 			router := newTestRouter(h)
 
 			rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/transitions",
@@ -1069,6 +1138,208 @@ func TestKillRun_RepeatedIsIdempotent(t *testing.T) {
 	}
 }
 
+// TestKillRun_ExpiresPendingApprovalsAfterCancel proves expiry runs after the
+// cancel, only pending rows of the run flip to expired, and one
+// approval_expired audit event is appended per expired row (ADR-028 §5).
+func TestKillRun_ExpiresPendingApprovalsAfterCancel(t *testing.T) {
+	detail := runningRun()
+	repo := &fakeRepo{detail: detail}
+	requester := uuid.New()
+	newRow := func(runID uuid.UUID, status string) *fakeApprovalRow {
+		return &fakeApprovalRow{id: uuid.New(), runID: runID, workflowID: "run-" + runID.String(),
+			gateName: "human_approval", requestedBy: requester, riskLevel: "R3", status: status}
+	}
+	pending := newRow(detail.ID, "pending")
+	rows := []*fakeApprovalRow{pending, newRow(detail.ID, "approved"), newRow(detail.ID, "rejected"),
+		newRow(detail.ID, "expired"), newRow(uuid.New(), "pending")}
+	var order []string
+	expirer := &fakeApprovalExpirer{rows: rows, onExpire: func() { order = append(order, "expire") }}
+	wf := &cancellingWorkflow{fakeWorkflow: &fakeWorkflow{}, onCancel: func() { order = append(order, "cancel") }}
+	h, _, auditStore := newHandlerWithAuditAndApprovals(t, repo, wf.fakeWorkflow, &fakeProvider{client: wf}, nil, expirer)
+	router := newTestRouter(h)
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/kill", "", true)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202: %s", rec.Code, rec.Body.String())
+	}
+	if !reflect.DeepEqual(order, []string{"cancel", "expire"}) {
+		t.Errorf("call order = %v, want [cancel expire]", order)
+	}
+	if expirer.calls != 1 || expirer.lastRunID != detail.ID {
+		t.Errorf("expirer calls = %d, last run = %s, want 1 / %s", expirer.calls, expirer.lastRunID, detail.ID)
+	}
+	for i, want := range []string{"expired", "approved", "rejected", "expired", "pending"} {
+		if rows[i].status != want {
+			t.Errorf("row %d status = %q, want %q", i, rows[i].status, want)
+		}
+	}
+	records := auditStore.Records(killTestWorkspaceID)
+	if len(records) != 2 {
+		t.Fatalf("audit records = %d, want 2 (run_killed + approval_expired)", len(records))
+	}
+	var expiredRec *sdkaudit.Record
+	for i := range records {
+		if records[i].Action == sdkaudit.ActionApprovalExpired {
+			expiredRec = &records[i]
+		}
+	}
+	if expiredRec == nil {
+		t.Fatalf("approval_expired audit record missing: %+v", records)
+	}
+	if expiredRec.ActorID != "system:api" ||
+		expiredRec.IdempotencyKey != "approval_expired:"+pending.id.String() ||
+		expiredRec.ResourceID != pending.id.String() {
+		t.Errorf("approval_expired envelope = actor %q, key %q, resource %q",
+			expiredRec.ActorID, expiredRec.IdempotencyKey, expiredRec.ResourceID)
+	}
+	details := expiredRec.DetailsMap()
+	wantDetails := map[string]any{
+		"approval_id": pending.id.String(), "run_id": detail.ID.String(),
+		"workflow_id": "run-" + detail.ID.String(), "gate_name": "human_approval",
+		"requested_by": requester.String(), "risk_level": "R3", "previous_status": "pending",
+		"trigger": "run_killed", "kill_idempotency_key": "run_killed:" + detail.ID.String(),
+		"killed_by": sdkaudit.ActorPrefixHuman + killTestAuthorID.String(),
+	}
+	for key, want := range wantDetails {
+		if got := details[key]; got != want {
+			t.Errorf("approval_expired details[%q] = %v, want %v", key, got, want)
+		}
+	}
+}
+
+// TestKillRun_ExpiryNoPendingApprovalsIsNoOp proves a killed run without
+// pending approvals is a no-op: only run_killed is audited.
+func TestKillRun_ExpiryNoPendingApprovalsIsNoOp(t *testing.T) {
+	detail := runningRun()
+	repo := &fakeRepo{detail: detail}
+	rows := []*fakeApprovalRow{
+		{id: uuid.New(), runID: detail.ID, status: "approved"},
+		{id: uuid.New(), runID: uuid.New(), status: "pending"},
+	}
+	expirer := &fakeApprovalExpirer{rows: rows}
+	h, _, auditStore := newHandlerWithAuditAndApprovals(t, repo, &fakeWorkflow{}, nil, nil, expirer)
+	router := newTestRouter(h)
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/kill", "", true)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202: %s", rec.Code, rec.Body.String())
+	}
+	if expirer.calls != 1 {
+		t.Errorf("expirer calls = %d, want 1", expirer.calls)
+	}
+	if rows[0].status != "approved" || rows[1].status != "pending" {
+		t.Errorf("row statuses = [%s %s], want [approved pending]", rows[0].status, rows[1].status)
+	}
+	records := auditStore.Records(killTestWorkspaceID)
+	if len(records) != 1 || records[0].Action != sdkaudit.ActionRunKilled {
+		t.Errorf("audit records = %+v, want only run_killed", records)
+	}
+}
+
+// TestKillRun_RepeatedKillExpiresIdempotentlyOnTerminatingPath proves the 202
+// re-kill path re-runs expiry and the approval_expired audit is appended once.
+func TestKillRun_RepeatedKillExpiresIdempotentlyOnTerminatingPath(t *testing.T) {
+	detail := runningRun()
+	repo := &fakeRepo{detail: detail}
+	pendingID := uuid.New()
+	rows := []*fakeApprovalRow{{id: pendingID, runID: detail.ID, status: "pending"}}
+	expirer := &fakeApprovalExpirer{rows: rows}
+	h, _, auditStore := newHandlerWithAuditAndApprovals(t, repo, &fakeWorkflow{}, nil, nil, expirer)
+	router := newTestRouter(h)
+
+	target := "/api/v1/runs/" + detail.ID.String() + "/kill"
+	for i := 0; i < 2; i++ {
+		rec := doRequest(router, http.MethodPost, target, "", true)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("kill %d status = %d, want 202: %s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+	if expirer.calls != 2 {
+		t.Errorf("expirer calls = %d, want 2 (re-run on re-kill)", expirer.calls)
+	}
+	if rows[0].status != "expired" {
+		t.Errorf("pending row status = %q, want expired", rows[0].status)
+	}
+	var approvalExpired, runKilled int
+	for _, rec := range auditStore.Records(killTestWorkspaceID) {
+		switch rec.Action {
+		case sdkaudit.ActionApprovalExpired:
+			approvalExpired++
+		case sdkaudit.ActionRunKilled:
+			runKilled++
+		}
+	}
+	if approvalExpired != 1 || runKilled != 1 {
+		t.Errorf("audit counts = approval_expired %d, run_killed %d; want 1/1", approvalExpired, runKilled)
+	}
+}
+
+// TestKillRun_CancelFailureDoesNotExpireApprovals proves a failed cancel (503)
+// never expires approvals of a still-live run.
+func TestKillRun_CancelFailureDoesNotExpireApprovals(t *testing.T) {
+	detail := runningRun()
+	repo := &fakeRepo{detail: detail}
+	rows := []*fakeApprovalRow{{id: uuid.New(), runID: detail.ID, status: "pending"}}
+	expirer := &fakeApprovalExpirer{rows: rows}
+	wf := &fakeWorkflow{cancelErr: serviceerror.NewUnavailable("connection refused")}
+	h, _, auditStore := newHandlerWithAuditAndApprovals(t, repo, wf, nil, nil, expirer)
+	router := newTestRouter(h)
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/kill", "", true)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+	if expirer.calls != 0 {
+		t.Errorf("expirer calls = %d, want 0 after failed cancel", expirer.calls)
+	}
+	if rows[0].status != "pending" {
+		t.Errorf("pending row status = %q, want pending", rows[0].status)
+	}
+	for _, rec := range auditStore.Records(killTestWorkspaceID) {
+		if rec.Action == sdkaudit.ActionApprovalExpired {
+			t.Errorf("unexpected approval_expired audit after failed cancel: %+v", rec)
+		}
+	}
+}
+
+// TestKillRun_ExpiryFailureDoesNotFailKill proves an expiry failure does not
+// turn the accepted kill into an error.
+func TestKillRun_ExpiryFailureDoesNotFailKill(t *testing.T) {
+	detail := runningRun()
+	repo := &fakeRepo{detail: detail}
+	expirer := &fakeApprovalExpirer{err: errors.New("approvals db down")}
+	h, _, auditStore := newHandlerWithAuditAndApprovals(t, repo, &fakeWorkflow{}, nil, nil, expirer)
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/kill", "", true)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202: %s", rec.Code, rec.Body.String())
+	}
+	if expirer.calls != 1 {
+		t.Errorf("expirer calls = %d, want 1", expirer.calls)
+	}
+	if n := len(auditStore.Records(killTestWorkspaceID)); n != 1 {
+		t.Errorf("audit records = %d, want 1 (only run_killed)", n)
+	}
+}
+
+// TestKillRun_ApprovalAuditFailureDoesNotFailKill proves the approval_expired
+// audit is not fail-closed after the cancel already succeeded.
+func TestKillRun_ApprovalAuditFailureDoesNotFailKill(t *testing.T) {
+	detail := runningRun()
+	rows := []*fakeApprovalRow{{id: uuid.New(), runID: detail.ID, status: "pending"}}
+	store := &sdkaudit.MemoryStore{}
+	auditor := &failActionAuditor{inner: sdkaudit.NewLoggerWithStore(store), failAction: sdkaudit.ActionApprovalExpired}
+	h := NewRunHandler(&fakeRepo{detail: detail}, &fakeProvider{client: &fakeWorkflow{}}, &fakeResolver{},
+		loadTestContract(t), "ai-sdlc-factory", auditor, &fakeApprovalExpirer{rows: rows})
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/kill", "", true)
+	if rec.Code != http.StatusAccepted || !auditor.failed || rows[0].status != "expired" {
+		t.Fatalf("status=%d failed=%v approval=%s, want 202/true/expired", rec.Code, auditor.failed, rows[0].status)
+	}
+	if n := len(store.Records(killTestWorkspaceID)); n != 1 {
+		t.Errorf("audit records = %d, want 1 (only run_killed)", n)
+	}
+}
+
 // TestKillRun_409AlreadyTerminal proves a run whose stored outcome is already
 // terminal is rejected with 409 before any cancel is sent.
 func TestKillRun_409AlreadyTerminal(t *testing.T) {
@@ -1175,7 +1446,7 @@ func TestKillRun_500NilAuditor(t *testing.T) {
 	repo := &fakeRepo{detail: detail}
 	wf := &fakeWorkflow{}
 	contract := loadTestContract(t)
-	h := NewRunHandler(repo, &fakeProvider{client: wf}, &fakeResolver{}, contract, "q", nil)
+	h := NewRunHandler(repo, &fakeProvider{client: wf}, &fakeResolver{}, contract, "q", nil, nil)
 	router := newTestRouter(h)
 
 	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/kill", "", true)

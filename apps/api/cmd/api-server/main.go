@@ -122,7 +122,7 @@ func main() {
 	runRepo := runsrepo.NewPostgresRunRepository(conn)
 	runResolver := runsHandler.NewRegistryResolver(teamRepo, processRepo)
 	runAPI := runsHandler.NewRunHandler(
-		runRepo, temporalProvider, runResolver, contract, cfg.TemporalTaskQueue, auditLogger,
+		runRepo, temporalProvider, runResolver, contract, cfg.TemporalTaskQueue, auditLogger, approvalRepo,
 	)
 
 	// IAM setup.

@@ -55,6 +55,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	temporalclient "go.temporal.io/sdk/client"
 
+	approvalsrepo "github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/approvals/repository"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/identity"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs/domain"
@@ -170,6 +171,7 @@ func TestKillRun_RealTemporalIntegration(t *testing.T) {
 		contract,
 		taskQueue,
 		sdkaudit.NewLogger(pool),
+		approvalsrepo.NewPostgresApprovalRepository(pool, sdkaudit.NewLogger(pool)),
 	)
 	router := killTestRouter(h)
 
@@ -181,6 +183,8 @@ func TestKillRun_RealTemporalIntegration(t *testing.T) {
 	runID := runs.RunID(killWorkspace, key)
 	seedKillTestWorkspace(t, ctx, pool)
 	seedKillTestRun(t, ctx, pool, runID, "build")
+	pendingApprovalID := seedKillTestApproval(t, ctx, pool, runID, "pending")
+	approvedApprovalID := seedKillTestApproval(t, ctx, pool, runID, "approved")
 
 	if _, err := observer.ExecuteWorkflow(ctx, temporalclient.StartWorkflowOptions{
 		ID:                    "run-" + runID.String(),
@@ -217,6 +221,24 @@ func TestKillRun_RealTemporalIntegration(t *testing.T) {
 		t.Fatalf("kill body = %+v, want {terminating %s}", accepted, runID)
 	}
 	t.Logf("POST /kill -> 202 %s", strings.TrimSpace(killRec.Body.String()))
+
+	// The successful kill expired only the pending approvals of the run and
+	// audited one approval_expired event (ADR-028 §5, issue #188).
+	for _, tc := range []struct {
+		id   uuid.UUID
+		want string
+	}{{pendingApprovalID, "expired"}, {approvedApprovalID, "approved"}} {
+		var got string
+		if err := pool.QueryRow(ctx, `SELECT status FROM approvals WHERE id = $1`, tc.id).Scan(&got); err != nil {
+			t.Fatalf("read approval %s: %v", tc.id, err)
+		}
+		if got != tc.want {
+			t.Fatalf("approval %s status = %q, want %q", tc.id, got, tc.want)
+		}
+	}
+	if n := countApprovalExpiredAudit(t, ctx, pool, pendingApprovalID); n != 1 {
+		t.Fatalf("approval_expired audit records = %d, want 1", n)
+	}
 
 	// The cancel really reached Temporal: the execution closes as CANCELED.
 	if err := waitForWorkflowCanceled(ctx, observer, "run-"+runID.String(), 2*time.Minute); err != nil {
@@ -511,6 +533,33 @@ func waitForRunParked(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, 
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
+}
+
+// seedKillTestApproval inserts one approval row of the run in the given status
+// and returns its id.
+func seedKillTestApproval(t *testing.T, ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, status string) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO approvals (id, workspace_id, gate_name, status, requested_by, risk_level, workflow_id, run_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		id, killWorkspace, "human_approval", status, killAuthor, "R3", "run-"+runID.String(), runID); err != nil {
+		t.Fatalf("seed approval row: %v", err)
+	}
+	return id
+}
+
+// countApprovalExpiredAudit counts the approval_expired records of one approval.
+func countApprovalExpiredAudit(t *testing.T, ctx context.Context, pool *pgxpool.Pool, approvalID uuid.UUID) int {
+	t.Helper()
+	var count int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM audit_log
+		WHERE workspace_id = $1 AND action = $2 AND resource_id = $3`,
+		killWorkspace, sdkaudit.ActionApprovalExpired, approvalID.String()).Scan(&count); err != nil {
+		t.Fatalf("read the approval_expired audit records: %v", err)
+	}
+	return count
 }
 
 // countKillAudit counts the run_killed records the handler appended.
