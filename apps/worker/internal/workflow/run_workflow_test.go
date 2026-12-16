@@ -1846,8 +1846,7 @@ func (s *RunWorkflowSuite) TestPanicOutcomeGuardRejectedAfterCancel() {
 // TestPanicOutcomeDeterministicAcrossExecutions pins that the panic path adds
 // no non-determinism: two fresh executions with the same input derive the same
 // run id, schedule the same single outcome write and surface the same panic
-// error. On replay the deferred recover and the recordOutcome activity call
-// replay from history without any time/rand/uuid.New*.
+// error.
 func (s *RunWorkflowSuite) TestPanicOutcomeDeterministicAcrossExecutions() {
 	key := "panic-deterministic-1"
 	panicValue := errors.New("deterministic boom")
