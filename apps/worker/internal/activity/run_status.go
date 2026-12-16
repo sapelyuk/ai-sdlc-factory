@@ -241,7 +241,8 @@ func (a *UpdateRunStatusActivity) Execute(ctx context.Context, input UpdateRunSt
 
 // UpdateRunOutcomeInput records how a run ended (ADR-027 point 3, ADR-028 §5).
 // The terminal outcomes are "succeeded" (RunWorkflow completed normally),
-// "failed" (RunWorkflow returned an error) and "cancelled" (kill switch).
+// "failed" (RunWorkflow returned an error or panicked, issue #198) and
+// "cancelled" (kill switch).
 // "running" is not a terminal outcome and is rejected.
 type UpdateRunOutcomeInput struct {
 	WorkspaceID uuid.UUID `json:"workspace_id"`

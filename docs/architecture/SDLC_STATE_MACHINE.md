@@ -189,9 +189,10 @@ conflict fails the workflow and is escalated to a human (issue #40).
   overwriting the pinned snapshot (ADR-027 §6).
 - The run outcome is persisted separately in `runs.outcome` (ADR-027 §3,
   issue #190): `RunWorkflow` writes `succeeded` on normal completion and
-  `failed` on failure completion through the guarded `UpdateRunOutcome` write
-  (`WHERE outcome = 'running'`, so the first terminal outcome wins), and
-  `cancelled` on a kill (ADR-028 §5). The workflow does not close while the
+  `failed` on failure completion — including a panic, where a deferred recover
+  records `failed` before re-panicking (issue #198) — through the guarded
+  `UpdateRunOutcome` write (`WHERE outcome = 'running'`, so the first terminal
+  outcome wins), and `cancelled` on a kill (ADR-028 §5). The workflow does not close while the
   terminal outcome has not been applied: the write retries are uncapped with a
   bounded backoff, and a guard rejection is accepted as first-writer-wins. A
   feedback-timeout exit (the Monitoring → Research loop stopping at its deadline,
@@ -207,6 +208,7 @@ conflict fails the workflow and is escalated to a human (issue #40).
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.8 | 16.12.2026 | Section 10: `failed` also covers the `RunWorkflow` panic path (a deferred recover records `failed` before re-panicking, #198). |
 | 1.7 | 15.12.2026 | Section 4: gate implementation is the `RunWorkflow` → `WaitGate` path (`run_workflow.go`); section 10: a run/day budget abort maps to `runs.outcome='failed'` (#197, ADR-027 §3). |
 | 1.6 | 13.12.2026 | Section 10: outcome write invariant (no close while the outcome is unapplied, uncapped bounded-backoff retries, guard rejection is first-writer-wins); feedback-timeout exit recorded as `succeeded` (#190, ADR-027 §3). |
 | 1.5 | 12.12.2026 | Section 10: `runs.outcome` terminal write on completion/failure (#190, ADR-027 §3). |
