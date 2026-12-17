@@ -100,21 +100,6 @@ type RunResult struct {
 	Transitions int64 `json:"transitions"`
 }
 
-// agentStates lists the SDLC states where a child TaskRunWorkflow runs agent
-// work. Human review, external evidence, and scheduled states do not start an
-// agent child (SDLC_STATE_MACHINE.md §2).
-var agentStates = map[string]bool{
-	"idea":         true,
-	"research":     true,
-	"requirements": true,
-	"design":       true,
-	"architecture": true,
-	"planning":     true,
-	"in_dev":       true,
-	"code_review":  true,
-	"qa":           true,
-}
-
 const (
 	defaultFeedbackTimeout = 24 * time.Hour
 	defaultMaxFeedback     = 1
@@ -385,8 +370,8 @@ stateLoop:
 			return nil, fmt.Errorf("run: stage %s: %w", current, err)
 		}
 
-		// Run agent child for agent states.
-		if agentStates[current] {
+		// Run agent child for agent states (contract worker field, SDLC_STATE_MACHINE.md §2).
+		if contract.IsAgentState(current) {
 			// Budget gate before the child (issue #197, PR B): run-level
 			// hard stop and the day-level check. A breach returns an error —
 			// never the feedback-deadline break path — so the run maps to
@@ -679,7 +664,7 @@ func returnToSender(
 	budget *runBudget,
 ) error {
 	producer, ok := producerState(contract, reviewState)
-	if !ok || !agentStates[producer] {
+	if !ok || !contract.IsAgentState(producer) {
 		return nil
 	}
 	// Budget gate before the rework child (issue #197, PR B): a rework child

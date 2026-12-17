@@ -193,6 +193,28 @@ func TestAgentStatesInvariant(t *testing.T) {
 	}
 }
 
+// TestWorkerClassificationDrivesAgentChildSpawn proves the spawn decision comes
+// from the contract worker field, not from the transition initiator: a
+// run_workflow transition out of a human state spawns no agent child.
+func (s *RunWorkflowSuite) TestWorkerClassificationDrivesAgentChildSpawn() {
+	s.contractJSON = []byte(`{
+		"version":"1.0",
+		"states":[{"id":"requirements_review","worker":"human"},{"id":"design","worker":"agent"}],
+		"transitions":[{"id":"3.4","from":"requirements_review","to":"design","initiator":"run_workflow","gate":null,"condition":"approved","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]
+	}`)
+	s.createRunOut.Status = "requirements_review"
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:    outcomeWorkspace,
+		IdempotencyKey: "worker-classification-spawn-1",
+		Name:           "worker classification drives spawn",
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal("design", result.Status)
+	s.Empty(s.childInputs, "a human-worker state must not spawn an agent child")
+}
+
 func (s *RunWorkflowSuite) SetupTest() {
 	s.logs = &capturingLogger{}
 	s.SetLogger(s.logs)
