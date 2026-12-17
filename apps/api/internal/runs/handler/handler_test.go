@@ -1247,9 +1247,8 @@ type terminatingWindowWorkflow struct {
 }
 
 func (w *terminatingWindowWorkflow) CancelWorkflow(ctx context.Context, workflowID, runID string) error {
-	if w.fakeWorkflow.cancelCalls > 0 && !w.cancelling {
-		w.t.Errorf("CancelWorkflow call %d: execution is not cancelling",
-			w.fakeWorkflow.cancelCalls+1)
+	if w.cancelCalls > 0 && !w.cancelling {
+		w.t.Errorf("CancelWorkflow call %d: execution is not cancelling", w.cancelCalls+1)
 		return errors.New("terminating-window fake: execution is not cancelling")
 	}
 	if err := w.fakeWorkflow.CancelWorkflow(ctx, workflowID, runID); err != nil {
