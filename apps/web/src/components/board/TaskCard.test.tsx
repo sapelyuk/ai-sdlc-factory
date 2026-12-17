@@ -1,17 +1,22 @@
-import { describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { TaskCard } from '@/components/board/TaskCard'
 import type { Run } from '@/lib/tasks'
 
 const draggable = vi.hoisted(() => ({
   transform: null as { x: number; y: number } | null,
   isDragging: false,
+  onPointerDown: vi.fn(),
 }))
 
 vi.mock('@dnd-kit/core', () => ({
-  useDraggable: () => ({
-    attributes: {},
-    listeners: {},
+  useDraggable: ({ disabled }: { id: string; disabled?: boolean }) => ({
+    attributes: {
+      role: 'button',
+      tabIndex: 0,
+      'aria-roledescription': 'draggable',
+    },
+    listeners: disabled ? undefined : { onPointerDown: draggable.onPointerDown },
     setNodeRef: () => undefined,
     transform: draggable.transform,
     isDragging: draggable.isDragging,
@@ -27,6 +32,12 @@ const run: Run = {
   created_at: '2026-11-20T09:00:00Z',
   updated_at: '2026-11-24T10:00:00Z',
 }
+
+beforeEach(() => {
+  draggable.transform = null
+  draggable.isDragging = false
+  draggable.onPointerDown.mockClear()
+})
 
 describe('TaskCard', () => {
   it('renders the run name, the state badge and updated_at', () => {
@@ -56,5 +67,44 @@ describe('TaskCard', () => {
 
     draggable.transform = null
     draggable.isDragging = false
+  })
+
+  it('shows no outcome badge and keeps the grab cursor while the run is running', () => {
+    render(<TaskCard run={run} />)
+
+    expect(screen.queryByTestId('outcome-run-0001')).not.toBeInTheDocument()
+    expect(screen.queryByText('Cancelled')).not.toBeInTheDocument()
+    expect(screen.queryByText('Failed')).not.toBeInTheDocument()
+    expect(screen.queryByText('Succeeded')).not.toBeInTheDocument()
+
+    const card = screen.getByTestId('task-run-0001')
+    expect(card).toHaveClass('cursor-grab')
+    expect(card).not.toHaveClass('cursor-default')
+  })
+
+  it('wires pointer-down drag listeners on a running card', () => {
+    render(<TaskCard run={run} />)
+
+    const card = screen.getByTestId('task-run-0001')
+    expect(card).toHaveAttribute('role', 'button')
+    fireEvent.pointerDown(card)
+    expect(draggable.onPointerDown).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['cancelled', 'Cancelled'],
+    ['failed', 'Failed'],
+    ['succeeded', 'Succeeded'],
+  ] as const)('shows the %s outcome badge and disables dragging', (outcome, label) => {
+    render(<TaskCard run={{ ...run, outcome }} />)
+
+    expect(screen.getByTestId('outcome-run-0001')).toHaveTextContent(label)
+
+    const card = screen.getByTestId('task-run-0001')
+    expect(card).toHaveClass('cursor-default')
+    expect(card).not.toHaveClass('cursor-grab')
+    // No active drag listeners: a pointer-down never reaches the drag handler.
+    fireEvent.pointerDown(card)
+    expect(draggable.onPointerDown).not.toHaveBeenCalled()
   })
 })

@@ -101,6 +101,18 @@ describe('fixture board client', () => {
     )
   })
 
+  it('rejects a transition for a terminal-outcome run without moving it', async () => {
+    const cancelledRun: Run = { ...IN_DEV_RUN, outcome: 'cancelled' }
+    const client = withTransitionGuard(createFixtureBoardClient([cancelledRun]))
+
+    await expect(client.recordTransition('token', cancelledRun.id, 'code_review')).rejects.toThrow(
+      'run already completed, cannot transition',
+    )
+
+    const runs = await client.listRuns('token')
+    expect(runs[0].status).toBe('in_dev')
+  })
+
   it('applies any target status when used without the guard (server stand-in)', async () => {
     // The fixture stands in for the server: on its own it does not validate
     // transition legality, `withTransitionGuard` does (#168 AC1).
@@ -177,6 +189,23 @@ describe('shared transition guard (#168 AC1)', () => {
     expect(inner.recordTransition).not.toHaveBeenCalled()
   })
 
+  it.each(['cancelled', 'failed', 'succeeded'] as const)(
+    'rejects a transition for a %s run and never delegates it',
+    async (outcome) => {
+      const terminalRun: Run = { ...IN_DEV_RUN, outcome }
+      const inner: BoardClient = {
+        listRuns: vi.fn().mockResolvedValue([terminalRun]),
+        recordTransition: vi.fn(),
+      }
+      const client = withTransitionGuard(inner)
+
+      await expect(
+        client.recordTransition('token', terminalRun.id, 'code_review'),
+      ).rejects.toThrow('run already completed, cannot transition')
+      expect(inner.recordTransition).not.toHaveBeenCalled()
+    },
+  )
+
   it('does not issue the transition request for a rejected transition (guarded HTTP client)', async () => {
     const fetchMock = vi
       .fn()
@@ -190,6 +219,25 @@ describe('shared transition guard (#168 AC1)', () => {
     )
 
     // Only the status read goes out; the POST is never issued.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/runs', {
+      headers: { Authorization: 'Bearer token-1' },
+    })
+  })
+
+  it('does not issue the transition request for a terminal-outcome run (guarded HTTP client)', async () => {
+    const terminalRun: Run = { ...IN_DEV_RUN, outcome: 'cancelled' }
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify([terminalRun]), { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const client = withTransitionGuard(createHttpBoardClient(HTTP_OPTS))
+
+    await expect(
+      client.recordTransition('token-1', terminalRun.id, 'code_review'),
+    ).rejects.toThrow('run already completed, cannot transition')
+
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(fetchMock).toHaveBeenCalledWith('/api/v1/runs', {
       headers: { Authorization: 'Bearer token-1' },

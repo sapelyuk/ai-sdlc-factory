@@ -322,6 +322,35 @@ describe('KanbanBoard', () => {
     expect(recordTransition).not.toHaveBeenCalled()
   })
 
+  it.each(['cancelled', 'failed', 'succeeded'] as const)(
+    'does not let a %s run start a drag or transition and keeps it in its status column',
+    async (outcome) => {
+      const terminalRun: Run = { ...FIXTURE_RUNS[0], outcome }
+      vi.mocked(listRuns).mockResolvedValue([terminalRun])
+      renderBoard()
+
+      const inDevColumn = await screen.findByTestId('column-in_dev')
+      expect(within(inDevColumn).getByText(terminalRun.name)).toBeInTheDocument()
+
+      dragStart(terminalRun.id)
+      // The terminal card never becomes an active drag: every column stays
+      // enabled, including qa and idea which a running in_dev drag would disable.
+      const columns = screen.getAllByTestId(/^column-/)
+      expect(columns).toHaveLength(15)
+      for (const column of columns) {
+        expect(column).toHaveAttribute('aria-disabled', 'false')
+      }
+
+      drop(terminalRun.id, 'code_review')
+
+      expect(recordTransition).not.toHaveBeenCalled()
+      expect(within(inDevColumn).getByText(terminalRun.name)).toBeInTheDocument()
+      expect(
+        within(screen.getByTestId('column-code_review')).queryByText(terminalRun.name),
+      ).not.toBeInTheDocument()
+    },
+  )
+
   it('ignores drops outside a column, on the source column or for unknown runs', async () => {
     vi.mocked(listRuns).mockResolvedValue([{ ...FIXTURE_RUNS[0] }])
     renderBoard()
