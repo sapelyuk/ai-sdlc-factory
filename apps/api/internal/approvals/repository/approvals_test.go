@@ -7,6 +7,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +47,11 @@ type fakeTx struct {
 	rows         *fakeRows
 	committed    bool
 	rolledBack   bool
+
+	lastQuerySQL  string
+	lastQueryArgs []any
+	setConfigArg  string
+	calls         []string
 }
 
 func (f *fakeTx) Begin(context.Context) (pgx.Tx, error) { return f, nil }
@@ -60,13 +66,20 @@ func (f *fakeTx) Prepare(context.Context, string, string) (*pgconn.StatementDesc
 	return nil, nil
 }
 func (f *fakeTx) Conn() *pgx.Conn { return nil }
-func (f *fakeTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+func (f *fakeTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	if strings.Contains(sql, "set_config") {
+		f.calls = append(f.calls, "set_config")
 		if f.setConfigErr != nil {
 			return pgconn.CommandTag{}, f.setConfigErr
 		}
+		if len(args) > 0 {
+			if v, ok := args[0].(string); ok {
+				f.setConfigArg = v
+			}
+		}
 		return pgconn.NewCommandTag("SELECT 1"), nil
 	}
+	f.calls = append(f.calls, "exec")
 	if f.execErr != nil {
 		return pgconn.CommandTag{}, f.execErr
 	}
@@ -76,7 +89,10 @@ func (f *fakeTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTa
 	}
 	return pgconn.NewCommandTag(tag), nil
 }
-func (f *fakeTx) Query(_ context.Context, _ string, _ ...any) (pgx.Rows, error) {
+func (f *fakeTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	f.calls = append(f.calls, "query")
+	f.lastQuerySQL = sql
+	f.lastQueryArgs = args
 	if f.queryErr != nil {
 		return nil, f.queryErr
 	}
@@ -86,6 +102,7 @@ func (f *fakeTx) Query(_ context.Context, _ string, _ ...any) (pgx.Rows, error) 
 	return f.rows, nil
 }
 func (f *fakeTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
+	f.calls = append(f.calls, "queryRow")
 	if f.queryRowFn != nil {
 		return f.queryRowFn(sql, args...)
 	}
@@ -699,6 +716,233 @@ func TestInTenant_SetTenantContextError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "set tenant context") {
 		t.Errorf("error %q should mention set tenant context", err.Error())
+	}
+}
+
+// TestExpirePendingByRun_ConditionalPendingOnly verifies the expiry UPDATE is
+// conditional on status='pending', scopes by run_id and mirrors the worker's
+// Expire column semantics (status + updated_at, no decided_at).
+func TestExpirePendingByRun_ConditionalPendingOnly(t *testing.T) {
+	ws := uuid.New()
+	runID := uuid.New()
+	approvalID := uuid.New()
+	requester := uuid.New()
+	tx := &fakeTx{rows: &fakeRows{data: []*fakeRow{{
+		values: []any{approvalID, "wf-1", "human_approval", requester, "R3"},
+	}}}}
+	repo := newFakeRepo(tx, &fakeAuditor{})
+
+	out, err := repo.ExpirePendingByRun(identity.WithTenant(context.Background(), ws, uuid.New()), runID)
+	if err != nil {
+		t.Fatalf("ExpirePendingByRun: %v", err)
+	}
+	if len(out) != 1 {
+		t.Fatalf("expired rows = %d, want 1", len(out))
+	}
+	if !tx.committed {
+		t.Error("ExpirePendingByRun should commit the transaction")
+	}
+	for _, want := range []string{
+		"UPDATE approvals",
+		"SET status = 'expired', updated_at = $2",
+		"WHERE run_id = $1 AND status = 'pending'",
+		"RETURNING id, COALESCE(workflow_id, ''), gate_name, requested_by, risk_level",
+	} {
+		if !strings.Contains(tx.lastQuerySQL, want) {
+			t.Errorf("expiry SQL %q missing %q", tx.lastQuerySQL, want)
+		}
+	}
+	if strings.Contains(tx.lastQuerySQL, "decided_at") {
+		t.Errorf("expiry SQL must not set decided_at: %q", tx.lastQuerySQL)
+	}
+	if len(tx.lastQueryArgs) != 2 {
+		t.Fatalf("expiry args = %d, want 2", len(tx.lastQueryArgs))
+	}
+	if got := tx.lastQueryArgs[0]; got != runID {
+		t.Errorf("expiry arg[0] = %v, want %s", got, runID)
+	}
+	if _, ok := tx.lastQueryArgs[1].(time.Time); !ok {
+		t.Errorf("expiry arg[1] type = %T, want time.Time", tx.lastQueryArgs[1])
+	}
+}
+
+// TestExpirePendingByRun_ReturnsExpiredRows verifies the RETURNING columns are
+// scanned into the expired rows returned to the kill handler.
+func TestExpirePendingByRun_ReturnsExpiredRows(t *testing.T) {
+	ws := uuid.New()
+	runID := uuid.New()
+	id1, id2 := uuid.New(), uuid.New()
+	req1, req2 := uuid.New(), uuid.New()
+	tx := &fakeTx{rows: &fakeRows{data: []*fakeRow{
+		{values: []any{id1, "wf-1", "human_approval", req1, "R3"}},
+		{values: []any{id2, "wf-2", "release_gate", req2, "R2"}},
+	}}}
+	repo := newFakeRepo(tx, &fakeAuditor{})
+
+	out, err := repo.ExpirePendingByRun(identity.WithTenant(context.Background(), ws, uuid.New()), runID)
+	if err != nil {
+		t.Fatalf("ExpirePendingByRun: %v", err)
+	}
+	if len(out) != 2 {
+		t.Fatalf("expired rows = %d, want 2", len(out))
+	}
+	if out[0].ID != id1 || out[0].WorkflowID != "wf-1" || out[0].GateName != "human_approval" ||
+		out[0].RequestedBy != req1 || out[0].RiskLevel != "R3" {
+		t.Errorf("first expired row = %+v", out[0])
+	}
+	if out[1].ID != id2 || out[1].WorkflowID != "wf-2" || out[1].GateName != "release_gate" ||
+		out[1].RequestedBy != req2 || out[1].RiskLevel != "R2" {
+		t.Errorf("second expired row = %+v", out[1])
+	}
+}
+
+// TestExpirePendingByRun_RLSTenantScope verifies expiry runs inside the
+// tenant-scoped transaction: without a workspace context it fails with
+// ErrMissingTenantContext before Begin, and with a valid context the
+// transaction sets app.current_workspace_id (set_config) with the workspace id
+// before issuing the expiry UPDATE query, i.e. the recorded call order is
+// exactly [set_config, query].
+func TestExpirePendingByRun_RLSTenantScope(t *testing.T) {
+	runID := uuid.New()
+	repo := NewPostgresApprovalRepository(nil, &fakeAuditor{})
+	if _, err := repo.ExpirePendingByRun(context.Background(), runID); !errors.Is(err, identity.ErrMissingTenantContext) {
+		t.Errorf("ExpirePendingByRun without tenant = %v, want ErrMissingTenantContext", err)
+	}
+
+	ws := uuid.New()
+	tx := &fakeTx{}
+	repo = newFakeRepo(tx, &fakeAuditor{})
+	if _, err := repo.ExpirePendingByRun(identity.WithTenant(context.Background(), ws, uuid.New()), runID); err != nil {
+		t.Fatalf("ExpirePendingByRun with tenant: %v", err)
+	}
+	if tx.setConfigArg != ws.String() {
+		t.Errorf("set_config workspace = %q, want %s", tx.setConfigArg, ws)
+	}
+	if want := []string{"set_config", "query"}; !slices.Equal(tx.calls, want) {
+		t.Errorf("transaction call order = %v, want %v (set_config must precede the expiry UPDATE query)", tx.calls, want)
+	}
+}
+
+// TestExpirePendingByRun_NoRowsIsNoOp verifies a run with no pending approvals
+// is a successful no-op returning no rows.
+func TestExpirePendingByRun_NoRowsIsNoOp(t *testing.T) {
+	ws := uuid.New()
+	tx := &fakeTx{rows: &fakeRows{}}
+	repo := newFakeRepo(tx, &fakeAuditor{})
+
+	out, err := repo.ExpirePendingByRun(identity.WithTenant(context.Background(), ws, uuid.New()), uuid.New())
+	if err != nil {
+		t.Fatalf("ExpirePendingByRun no-op: %v", err)
+	}
+	if len(out) != 0 {
+		t.Errorf("expired rows = %d, want 0", len(out))
+	}
+	if !tx.committed {
+		t.Error("no-op expiry should still commit the transaction")
+	}
+}
+
+// TestExpirePendingByRun_QueryError verifies a database error rolls back.
+func TestExpirePendingByRun_QueryError(t *testing.T) {
+	ws := uuid.New()
+	tx := &fakeTx{queryErr: errors.New("boom")}
+	repo := newFakeRepo(tx, &fakeAuditor{})
+
+	if _, err := repo.ExpirePendingByRun(identity.WithTenant(context.Background(), ws, uuid.New()), uuid.New()); err == nil {
+		t.Fatal("expected error from ExpirePendingByRun")
+	}
+	if !tx.rolledBack {
+		t.Error("ExpirePendingByRun should roll back on query error")
+	}
+}
+
+// TestExpirePendingByRun_ScanError verifies a RETURNING scan failure rolls back.
+func TestExpirePendingByRun_ScanError(t *testing.T) {
+	ws := uuid.New()
+	tx := &fakeTx{rows: &fakeRows{data: []*fakeRow{{err: errors.New("bad row")}}}}
+	repo := newFakeRepo(tx, &fakeAuditor{})
+
+	if _, err := repo.ExpirePendingByRun(identity.WithTenant(context.Background(), ws, uuid.New()), uuid.New()); err == nil {
+		t.Fatal("expected scan error from ExpirePendingByRun")
+	}
+	if !tx.rolledBack {
+		t.Error("ExpirePendingByRun should roll back on scan error")
+	}
+}
+
+// TestExpiredEvent_BuildsAuditEvent verifies the approval_expired event shape
+// required by ADR-028 §5 and the owner decision on issue #188.
+func TestExpiredEvent_BuildsAuditEvent(t *testing.T) {
+	ws := uuid.New()
+	runID := uuid.New()
+	approvalID := uuid.New()
+	requester := uuid.New()
+	killedBy := sdkaudit.ActorPrefixHuman + uuid.NewString()
+	event := ExpiredEvent(ExpiredRecord{
+		WorkspaceID: ws,
+		ApprovalID:  approvalID,
+		RunID:       runID,
+		WorkflowID:  "wf-1",
+		GateName:    "human_approval",
+		RequestedBy: requester,
+		RiskLevel:   "R3",
+		KilledBy:    killedBy,
+	})
+
+	if event.WorkspaceID != ws {
+		t.Errorf("event.WorkspaceID = %s, want %s", event.WorkspaceID, ws)
+	}
+	if event.ActorID != "system:api" {
+		t.Errorf("event.ActorID = %q, want system:api", event.ActorID)
+	}
+	if event.Action != sdkaudit.ActionApprovalExpired {
+		t.Errorf("event.Action = %q, want %q", event.Action, sdkaudit.ActionApprovalExpired)
+	}
+	if want := sdkaudit.ActionApprovalExpired + ":" + approvalID.String(); event.IdempotencyKey != want {
+		t.Errorf("event.IdempotencyKey = %q, want %q", event.IdempotencyKey, want)
+	}
+	if event.ResourceID != approvalID.String() {
+		t.Errorf("event.ResourceID = %q, want %s", event.ResourceID, approvalID)
+	}
+	wantDetails := map[string]any{
+		"approval_id":          approvalID.String(),
+		"run_id":               runID.String(),
+		"workflow_id":          "wf-1",
+		"gate_name":            "human_approval",
+		"requested_by":         requester.String(),
+		"risk_level":           "R3",
+		"previous_status":      "pending",
+		"trigger":              "run_killed",
+		"kill_idempotency_key": "run_killed:" + runID.String(),
+		"killed_by":            killedBy,
+	}
+	if len(event.Details) != len(wantDetails) {
+		t.Errorf("event.Details keys = %d, want %d", len(event.Details), len(wantDetails))
+	}
+	for key, want := range wantDetails {
+		if got := event.Details[key]; got != want {
+			t.Errorf("event.Details[%q] = %v, want %v", key, got, want)
+		}
+	}
+}
+
+// TestExpiredEvent_IdempotencyKeyStable verifies the event idempotency key is
+// derived from the approval id alone, so a retried kill cannot double-log.
+func TestExpiredEvent_IdempotencyKeyStable(t *testing.T) {
+	approvalID := uuid.New()
+	rec := ExpiredRecord{
+		WorkspaceID: uuid.New(),
+		ApprovalID:  approvalID,
+		RunID:       uuid.New(),
+		KilledBy:    sdkaudit.ActorPrefixHuman + uuid.NewString(),
+	}
+	first := ExpiredEvent(rec)
+	second := ExpiredEvent(rec)
+	if first.IdempotencyKey != second.IdempotencyKey {
+		t.Errorf("idempotency key changed: %q vs %q", first.IdempotencyKey, second.IdempotencyKey)
+	}
+	if want := "approval_expired:" + approvalID.String(); first.IdempotencyKey != want {
+		t.Errorf("idempotency key = %q, want %q", first.IdempotencyKey, want)
 	}
 }
 

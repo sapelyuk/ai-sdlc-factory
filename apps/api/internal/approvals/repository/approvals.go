@@ -23,6 +23,7 @@ type ApprovalRepository interface {
 	GetByID(ctx context.Context, id uuid.UUID) (*domain.ApprovalRequest, error)
 	Approve(ctx context.Context, id uuid.UUID, decidedBy uuid.UUID, comment string) error
 	Reject(ctx context.Context, id uuid.UUID, decidedBy uuid.UUID, comment string) error
+	ExpirePendingByRun(ctx context.Context, runID uuid.UUID) ([]*domain.ExpiredApproval, error)
 }
 
 // pgxBeginner is the subset of *pgxpool.Pool the repository opens transactions
@@ -122,6 +123,41 @@ func (r *PostgresApprovalRepository) Approve(ctx context.Context, id uuid.UUID, 
 // Reject records a negative decision. A decided request cannot be rejected.
 func (r *PostgresApprovalRepository) Reject(ctx context.Context, id uuid.UUID, decidedBy uuid.UUID, comment string) error {
 	return r.decide(ctx, id, domain.StatusRejected, decidedBy, comment)
+}
+
+// ExpirePendingByRun marks every pending request of a run as expired and
+// returns the expired rows for the approval_expired audit trail (ADR-028 §5).
+// The kill switch calls it only after CancelWorkflow succeeds. The UPDATE is
+// conditional on status='pending', so decided and already expired rows are
+// untouched and a repeated kill during the terminating window is a no-op that
+// returns no rows. updated_at follows the worker's Expire semantics; decided_at
+// is not set because the owner never answered.
+func (r *PostgresApprovalRepository) ExpirePendingByRun(ctx context.Context, runID uuid.UUID) ([]*domain.ExpiredApproval, error) {
+	var out []*domain.ExpiredApproval
+	err := r.inTenant(ctx, func(tx pgx.Tx, _ uuid.UUID) error {
+		rows, err := tx.Query(ctx, `
+			UPDATE approvals
+			SET status = 'expired', updated_at = $2
+			WHERE run_id = $1 AND status = 'pending'
+			RETURNING id, COALESCE(workflow_id, ''), gate_name, requested_by, risk_level`,
+			runID, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var rec domain.ExpiredApproval
+			if err := rows.Scan(&rec.ID, &rec.WorkflowID, &rec.GateName, &rec.RequestedBy, &rec.RiskLevel); err != nil {
+				return err
+			}
+			out = append(out, &rec)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, fmt.Errorf("expire pending approvals for run %s: %w", runID, err)
+	}
+	return out, nil
 }
 
 // decisionRecord is the snapshot of a request that the audit record carries.
@@ -227,6 +263,45 @@ func decidedEvent(rec decisionRecord) sdkaudit.Event {
 			"decision":     string(rec.status),
 			"requested_by": rec.requestedBy.String(),
 			"risk_level":   rec.riskLevel,
+		},
+	}
+}
+
+// ExpiredRecord is the snapshot of a pending approval expired because its run
+// was killed.
+type ExpiredRecord struct {
+	WorkspaceID uuid.UUID
+	ApprovalID  uuid.UUID
+	RunID       uuid.UUID
+	WorkflowID  string
+	GateName    string
+	RequestedBy uuid.UUID
+	RiskLevel   string
+	KilledBy    string
+}
+
+// ExpiredEvent builds the approval_expired audit event of a pending request
+// expired by the kill switch (ADR-028 §5). The system actor records the
+// expiry; killed_by carries the human principal that issued the kill.
+func ExpiredEvent(rec ExpiredRecord) sdkaudit.Event {
+	runID := rec.RunID.String()
+	return sdkaudit.Event{
+		WorkspaceID:    rec.WorkspaceID,
+		ActorID:        sdkaudit.SystemActor("api"),
+		Action:         sdkaudit.ActionApprovalExpired,
+		IdempotencyKey: sdkaudit.ActionApprovalExpired + ":" + rec.ApprovalID.String(),
+		ResourceID:     rec.ApprovalID.String(),
+		Details: map[string]any{
+			"approval_id":          rec.ApprovalID.String(),
+			"run_id":               runID,
+			"workflow_id":          rec.WorkflowID,
+			"gate_name":            rec.GateName,
+			"requested_by":         rec.RequestedBy.String(),
+			"risk_level":           rec.RiskLevel,
+			"previous_status":      "pending",
+			"trigger":              sdkaudit.ActionRunKilled,
+			"kill_idempotency_key": sdkaudit.ActionRunKilled + ":" + runID,
+			"killed_by":            rec.KilledBy,
 		},
 	}
 }

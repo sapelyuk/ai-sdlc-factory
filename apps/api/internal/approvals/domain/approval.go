@@ -47,3 +47,14 @@ type ApprovalRequest struct {
 type ApproveDecision struct {
 	Comment string `json:"comment,omitempty"`
 }
+
+// ExpiredApproval is the subset of an approval request returned when its
+// pending row is expired because the run was killed (ADR-028 §5). It carries
+// the fields the approval_expired audit event records.
+type ExpiredApproval struct {
+	ID          uuid.UUID
+	WorkflowID  string
+	GateName    string
+	RequestedBy uuid.UUID
+	RiskLevel   string
+}
