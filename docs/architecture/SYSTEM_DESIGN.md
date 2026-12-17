@@ -385,7 +385,7 @@ Month-level budgets are not implemented in v1 (M3). The kill switch (`POST /api/
 
 ### 12.1. Backend
 
-- **Language:** Go 1.26+ (ADR-001).
+- **Language:** Go 1.27+ (ADR-001).
 - **Frameworks:** chi/echo, OpenAPI 3.1.
 - **MCP:** `github.com/mark3labs/mcp-go` (ADR-022) — Tool Gateway (MCP server + client + ProxyTool).
 - **Orchestration:** Temporal Go SDK (ADR-002), NATS JetStream.

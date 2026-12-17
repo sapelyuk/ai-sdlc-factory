@@ -9,9 +9,9 @@ import (
 )
 
 var (
-	ErrTokenExpired     = errors.New("token is expired")
-	ErrTokenInvalid     = errors.New("invalid token")
-	ErrTokenMalformed   = errors.New("malformed token")
+	ErrTokenExpired   = errors.New("token is expired")
+	ErrTokenInvalid   = errors.New("invalid token")
+	ErrTokenMalformed = errors.New("malformed token")
 )
 
 // JWTService handles JWT token generation and validation.

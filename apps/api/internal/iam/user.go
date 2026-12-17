@@ -48,6 +48,6 @@ type LoginRequest struct {
 
 // LoginResponse is the DTO returned after successful login.
 type LoginResponse struct {
-	Token string        `json:"token"`
-	User  UserResponse  `json:"user"`
+	Token string       `json:"token"`
+	User  UserResponse `json:"user"`
 }

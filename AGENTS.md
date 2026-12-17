@@ -64,7 +64,7 @@ Conventional Commits with issue reference.
 
 ## Stack
 
-- Backend: **Go** 1.26+.
+- Backend: **Go** 1.27+.
 - Frontend: **TypeScript + React**.
 - Orchestration: **Temporal** (Go SDK).
 - Database: **PostgreSQL 18 + pgvector**.

@@ -64,7 +64,7 @@ internal/workflow/          — TaskRunWorkflow, SDLCWorkflow
 go test ./... -v -cover
 ```
 
-Requires Go 1.26+.
+Requires Go 1.27+.
 
 ## References
 

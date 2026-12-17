@@ -1,3 +1,3 @@
 module github.com/sapelyuk/ai-sdlc-factory/apps/semantic-indexer
 
-go 1.26.0
+go 1.27.1
