@@ -1,22 +1,22 @@
 {
   "version": "1.0",
-  "description": "Authoritative machine-readable SDLC state machine of ai-sdlc-factory: the 15 runs.status states and the 15 legal transitions between them. State order is the order of the runs.status CHECK constraint in migrations/postgres/0002_init_tasks_and_sdlc.up.sql. docs/architecture/SDLC_STATE_MACHINE.md section 3 mirrors this file and the migration tests fail when the two drift. Initiators: run_workflow (advanced by the run workflow), human_approval (a decision recorded in the approval queue), external_evidence (a fact produced outside the platform, for example CI result or deploy healthcheck), scheduled (a time-based trigger). Error semantics: error.status is always stay_in_state (a rejected transition never moves the run), error.audit is always true (every rejected attempt is written to audit_log), error.escalation is none, max_rounds (the review loop reached max_rounds, section 7) or max_steps_or_cost (the workflow passed its step or budget limit, section 6). Every transition is additionally bounded by the StageRun deadline and the circuit breakers of section 7.",
+  "description": "Authoritative machine-readable SDLC state machine of ai-sdlc-factory: the 15 runs.status states and the 15 legal transitions between them. State order is the order of the runs.status CHECK constraint in migrations/postgres/0002_init_tasks_and_sdlc.up.sql. docs/architecture/SDLC_STATE_MACHINE.md section 3 mirrors this file and the migration tests fail when the two drift. Worker classification of a state: agent (RunWorkflow spawns an agent child in this state), human (waits for a human approval decision), external (waits for external evidence), scheduled (waits for a time-based trigger). worker describes the work inside the state, not the organizational Responsible role (SDLC_STATE_MACHINE.md section 2, slp-core.yaml) and not the transition initiator, which describes the outgoing transition trigger (in_dev keeps worker=agent while transition 3.9 has initiator=external_evidence). Initiators: run_workflow (advanced by the run workflow), human_approval (a decision recorded in the approval queue), external_evidence (a fact produced outside the platform, for example CI result or deploy healthcheck), scheduled (a time-based trigger). Error semantics: error.status is always stay_in_state (a rejected transition never moves the run), error.audit is always true (every rejected attempt is written to audit_log), error.escalation is none, max_rounds (the review loop reached max_rounds, section 7) or max_steps_or_cost (the workflow passed its step or budget limit, section 6). Every transition is additionally bounded by the StageRun deadline and the circuit breakers of section 7.",
   "states": [
-    { "id": "idea", "label": "Idea" },
-    { "id": "research", "label": "Research" },
-    { "id": "requirements", "label": "Requirements" },
-    { "id": "requirements_review", "label": "RequirementsReview" },
-    { "id": "design", "label": "Design" },
-    { "id": "architecture", "label": "Architecture" },
-    { "id": "architecture_review", "label": "ArchitectureReview" },
-    { "id": "planning", "label": "Planning" },
-    { "id": "in_dev", "label": "InDev" },
-    { "id": "code_review", "label": "CodeReview" },
-    { "id": "qa", "label": "QA" },
-    { "id": "build", "label": "Build" },
-    { "id": "release", "label": "Release" },
-    { "id": "deploy", "label": "Deploy" },
-    { "id": "monitoring", "label": "Monitoring" }
+    { "id": "idea", "label": "Idea", "worker": "agent" },
+    { "id": "research", "label": "Research", "worker": "agent" },
+    { "id": "requirements", "label": "Requirements", "worker": "agent" },
+    { "id": "requirements_review", "label": "RequirementsReview", "worker": "human" },
+    { "id": "design", "label": "Design", "worker": "agent" },
+    { "id": "architecture", "label": "Architecture", "worker": "agent" },
+    { "id": "architecture_review", "label": "ArchitectureReview", "worker": "human" },
+    { "id": "planning", "label": "Planning", "worker": "agent" },
+    { "id": "in_dev", "label": "InDev", "worker": "agent" },
+    { "id": "code_review", "label": "CodeReview", "worker": "agent" },
+    { "id": "qa", "label": "QA", "worker": "agent" },
+    { "id": "build", "label": "Build", "worker": "external" },
+    { "id": "release", "label": "Release", "worker": "human" },
+    { "id": "deploy", "label": "Deploy", "worker": "external" },
+    { "id": "monitoring", "label": "Monitoring", "worker": "scheduled" }
   ],
   "transitions": [
     {

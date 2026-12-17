@@ -52,6 +52,9 @@ func TestContractMatchesRunStates(t *testing.T) {
 		assert.NotEqual(t, s.ID, s.Label, "state %q label must be a display name", s.ID)
 		assert.Equal(t, s.Label, contract.Label(s.ID))
 		assert.Equal(t, runs.RunStatus(s.ID).Valid(), contract.HasState(s.ID))
+		assert.True(t, validWorker(s.Worker), "state %q has invalid worker %q", s.ID, s.Worker)
+		assert.Equal(t, s.Worker, contract.Worker(s.ID))
+		assert.Equal(t, s.Worker == WorkerAgent, contract.IsAgentState(s.ID))
 	}
 }
 
@@ -129,6 +132,8 @@ func TestFindRejectsUndocumentedPairs(t *testing.T) {
 	assert.False(t, ok, "an unknown state has no outgoing transition")
 	assert.Zero(t, contract.Order("not_a_state"))
 	assert.Empty(t, contract.Label("not_a_state"))
+	assert.Empty(t, contract.Worker("not_a_state"))
+	assert.False(t, contract.IsAgentState("not_a_state"))
 }
 
 // The JSON round trip is what crosses the Temporal boundary: the activity
@@ -144,6 +149,7 @@ func TestContractSurvivesJSONRoundTrip(t *testing.T) {
 	tr, ok := decoded.Find(string(runs.RunStatusIdea), string(runs.RunStatusResearch))
 	require.True(t, ok, "lookups must work after a JSON round trip")
 	assert.Equal(t, "3.1", tr.ID)
+	assert.Equal(t, WorkerAgent, decoded.Worker("idea"))
 	assert.NoError(t, decoded.Validate())
 }
 
@@ -151,7 +157,10 @@ func TestValidateRejectsMalformedContracts(t *testing.T) {
 	minimal := func(mutate func(*Contract)) *Contract {
 		c := &Contract{
 			Version: "1.0",
-			States:  []State{{ID: "idea", Label: "Idea"}, {ID: "research", Label: "Research"}},
+			States: []State{
+				{ID: "idea", Label: "Idea", Worker: WorkerAgent},
+				{ID: "research", Label: "Research", Worker: WorkerAgent},
+			},
 			Transitions: []Transition{{
 				ID: "3.1", From: "idea", To: "research",
 				Initiator: InitiatorRunWorkflow, Condition: "captured",
@@ -170,7 +179,11 @@ func TestValidateRejectsMalformedContracts(t *testing.T) {
 		{"no state", minimal(func(c *Contract) { c.States = nil })},
 		{"no transition", minimal(func(c *Contract) { c.Transitions = nil })},
 		{"empty state id", minimal(func(c *Contract) { c.States[0].ID = " " })},
-		{"duplicate state", minimal(func(c *Contract) { c.States = append(c.States, State{ID: "idea"}) })},
+		{"missing worker", minimal(func(c *Contract) { c.States[0].Worker = "" })},
+		{"unknown worker", minimal(func(c *Contract) { c.States[0].Worker = "robot" })},
+		{"duplicate state", minimal(func(c *Contract) {
+			c.States = append(c.States, State{ID: "idea", Worker: WorkerAgent})
+		})},
 		{"empty transition id", minimal(func(c *Contract) { c.Transitions[0].ID = "" })},
 		{"duplicate transition id", minimal(func(c *Contract) {
 			c.Transitions = append(c.Transitions, c.Transitions[0])
@@ -183,7 +196,7 @@ func TestValidateRejectsMalformedContracts(t *testing.T) {
 		{"audit disabled", minimal(func(c *Contract) { c.Transitions[0].Error.Audit = false })},
 		{"unknown escalation", minimal(func(c *Contract) { c.Transitions[0].Error.Escalation = "yell" })},
 		{"two outgoing transitions", minimal(func(c *Contract) {
-			c.States = append(c.States, State{ID: "design", Label: "Design"})
+			c.States = append(c.States, State{ID: "design", Label: "Design", Worker: WorkerAgent})
 			c.Transitions = append(c.Transitions, Transition{
 				ID: "3.1b", From: "idea", To: "design", Initiator: InitiatorRunWorkflow,
 				Condition: "other", Error: TransitionError{Status: ErrorStatusStayInState, Audit: true},
@@ -203,6 +216,8 @@ func TestValidateRejectsMalformedContracts(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = nilContract.Find("idea", "research")
 	assert.False(t, ok)
+	assert.Empty(t, nilContract.Worker("idea"))
+	assert.False(t, nilContract.IsAgentState("idea"))
 }
 
 func TestParseRejectsMalformedJSON(t *testing.T) {
@@ -229,7 +244,10 @@ func TestLoadFile(t *testing.T) {
 func TestParseNormalisesGateKeepsDocumentedNull(t *testing.T) {
 	raw := `{
 	  "version": "1.0",
-	  "states": [{"id": "idea", "label": "Idea"}, {"id": "research", "label": "Research"}],
+	  "states": [
+	    {"id": "idea", "label": "Idea", "worker": "agent"},
+	    {"id": "research", "label": "Research", "worker": "agent"}
+	  ],
 	  "transitions": [
 	    {"id": "3.1", "from": "idea", "to": "research", "initiator": "run_workflow",
 	     "condition": "c", "error": {"status": "stay_in_state", "audit": true, "escalation": "none"}},

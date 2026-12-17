@@ -83,28 +83,33 @@ func TestHasState(t *testing.T) {
 }
 
 func TestParseRejectsMalformedContract(t *testing.T) {
+	if _, err := Parse([]byte("{")); err == nil {
+		t.Fatal("Parse() error = nil, want a parse error")
+	}
 	cases := map[string]string{
-		"invalid json":        `{`,
-		"missing version":     `{"states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
+		"missing version":     `{"states":[{"id":"idea","label":"Idea","worker":"agent"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
 		"no states":           `{"version":"1.0","states":[],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
-		"no transitions":      `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[]}`,
-		"unknown from":        `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"3.1","from":"nope","to":"idea","initiator":"run_workflow"}]}`,
-		"unknown to":          `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"3.1","from":"idea","to":"nope","initiator":"run_workflow"}]}`,
-		"duplicate pair":      `{"version":"1.0","states":[{"id":"idea","label":"Idea"},{"id":"research","label":"Research"}],"transitions":[{"id":"3.1","from":"idea","to":"research","initiator":"run_workflow"},{"id":"3.1b","from":"idea","to":"research","initiator":"run_workflow"}]}`,
-		"duplicate state":     `{"version":"1.0","states":[{"id":"idea","label":"Idea"},{"id":"idea","label":"Idea2"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
-		"empty transition id": `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
+		"no transitions":      `{"version":"1.0","states":[{"id":"idea","label":"Idea","worker":"agent"}],"transitions":[]}`,
+		"unknown from":        `{"version":"1.0","states":[{"id":"idea","label":"Idea","worker":"agent"}],"transitions":[{"id":"3.1","from":"nope","to":"idea","initiator":"run_workflow"}]}`,
+		"unknown to":          `{"version":"1.0","states":[{"id":"idea","label":"Idea","worker":"agent"}],"transitions":[{"id":"3.1","from":"idea","to":"nope","initiator":"run_workflow"}]}`,
+		"duplicate pair":      `{"version":"1.0","states":[{"id":"idea","label":"Idea","worker":"agent"},{"id":"research","label":"Research","worker":"agent"}],"transitions":[{"id":"3.1","from":"idea","to":"research","initiator":"run_workflow"},{"id":"3.1b","from":"idea","to":"research","initiator":"run_workflow"}]}`,
+		"duplicate state":     `{"version":"1.0","states":[{"id":"idea","label":"Idea","worker":"agent"},{"id":"idea","label":"Idea2","worker":"agent"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
+		"empty transition id": `{"version":"1.0","states":[{"id":"idea","label":"Idea","worker":"agent"}],"transitions":[{"id":"","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
+		"missing worker":      `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
+		"empty worker":        `{"version":"1.0","states":[{"id":"idea","label":"Idea","worker":""}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
+		"unknown worker":      `{"version":"1.0","states":[{"id":"idea","label":"Idea","worker":"robot"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
 	}
 	for name, payload := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Parse([]byte(payload)); err == nil {
-				t.Fatal("Parse() error = nil, want an invalid contract error")
+			if _, err := Parse([]byte(payload)); !errors.Is(err, ErrInvalidContract) {
+				t.Fatalf("Parse() error = %v, want ErrInvalidContract", err)
 			}
 		})
 	}
 }
 
 func TestParseAcceptsNullGate(t *testing.T) {
-	payload := `{"version":"1.0","states":[{"id":"idea","label":"Idea"},{"id":"research","label":"Research"}],"transitions":[{"id":"3.1","from":"idea","to":"research","initiator":"run_workflow","gate":null}]}`
+	payload := `{"version":"1.0","states":[{"id":"idea","label":"Idea","worker":"agent"},{"id":"research","label":"Research","worker":"agent"}],"transitions":[{"id":"3.1","from":"idea","to":"research","initiator":"run_workflow","gate":null}]}`
 	c, err := Parse([]byte(payload))
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
@@ -115,6 +120,30 @@ func TestParseAcceptsNullGate(t *testing.T) {
 	}
 	if tr.Gate != "" {
 		t.Errorf("gate = %q, want empty string for JSON null", tr.Gate)
+	}
+	if got := c.Worker("idea"); got != WorkerAgent {
+		t.Errorf("Worker(idea) = %q, want %q", got, WorkerAgent)
+	}
+	if !c.IsAgentState("research") {
+		t.Error("IsAgentState(research) = false, want true")
+	}
+}
+
+func TestWorkerAccessors(t *testing.T) {
+	c := loadContract(t)
+	for id, want := range map[string]string{
+		"build": WorkerExternal, "requirements_review": WorkerHuman, "monitoring": WorkerScheduled,
+	} {
+		if got := c.Worker(id); got != want {
+			t.Errorf("Worker(%s) = %q, want %q", id, got, want)
+		}
+	}
+	if c.IsAgentState("build") || c.Worker("done") != "" || c.IsAgentState("done") {
+		t.Error("non-agent and unknown states must not be agent states")
+	}
+	var nilContract *Contract
+	if nilContract.Worker("idea") != "" || nilContract.IsAgentState("idea") {
+		t.Error("nil contract must report no worker")
 	}
 }
 

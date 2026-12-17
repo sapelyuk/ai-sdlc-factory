@@ -36,6 +36,18 @@ const (
 	InitiatorScheduled = "scheduled"
 )
 
+// Worker classifications of a state (contract field "worker").
+const (
+	// WorkerAgent marks a state where RunWorkflow spawns an agent child.
+	WorkerAgent = "agent"
+	// WorkerHuman marks a state that waits for a human approval decision.
+	WorkerHuman = "human"
+	// WorkerExternal marks a state that waits for external evidence.
+	WorkerExternal = "external"
+	// WorkerScheduled marks a state that waits for a time-based trigger.
+	WorkerScheduled = "scheduled"
+)
+
 // Error escalations of a rejected transition (contract field "error.escalation").
 const (
 	EscalationNone           = "none"
@@ -76,10 +88,11 @@ type Transition struct {
 	Error TransitionError `json:"error"`
 }
 
-// State is one SDLC status with its display label.
+// State is one SDLC status with its display label and worker classification.
 type State struct {
-	ID    string `json:"id"`
-	Label string `json:"label"`
+	ID     string `json:"id"`
+	Label  string `json:"label"`
+	Worker string `json:"worker"`
 }
 
 // Contract is the parsed transition table plus its lookup indexes.
@@ -102,8 +115,9 @@ type wireContract struct {
 	Version     string `json:"version"`
 	Description string `json:"description"`
 	States      []struct {
-		ID    string `json:"id"`
-		Label string `json:"label"`
+		ID     string `json:"id"`
+		Label  string `json:"label"`
+		Worker string `json:"worker"`
 	} `json:"states"`
 	Transitions []struct {
 		ID        string  `json:"id"`
@@ -128,7 +142,7 @@ func Parse(data []byte) (*Contract, error) {
 	}
 	c := &Contract{Version: wire.Version, Description: wire.Description}
 	for _, s := range wire.States {
-		c.States = append(c.States, State{ID: s.ID, Label: s.Label})
+		c.States = append(c.States, State{ID: s.ID, Label: s.Label, Worker: s.Worker})
 	}
 	for _, t := range wire.Transitions {
 		gate := ""
@@ -191,6 +205,10 @@ func (c *Contract) Validate() error {
 		}
 		if known[s.ID] {
 			return fmt.Errorf("statemachine: duplicate state %q: %w", s.ID, ErrInvalidContract)
+		}
+		if !validWorker(s.Worker) {
+			return fmt.Errorf("statemachine: state %q: unknown worker %q: %w",
+				s.ID, s.Worker, ErrInvalidContract)
 		}
 		known[s.ID] = true
 	}
@@ -299,6 +317,24 @@ func (c *Contract) Label(id string) string {
 	return ""
 }
 
+// Worker returns the worker classification of a state, empty when it is unknown.
+func (c *Contract) Worker(id string) string {
+	if c == nil {
+		return ""
+	}
+	for _, s := range c.States {
+		if s.ID == id {
+			return s.Worker
+		}
+	}
+	return ""
+}
+
+// IsAgentState reports whether RunWorkflow spawns an agent child in id.
+func (c *Contract) IsAgentState(id string) bool {
+	return c.Worker(id) == WorkerAgent
+}
+
 // ensureIndex rebuilds the lookup indexes after a JSON round trip.
 func (c *Contract) ensureIndex() error {
 	if c == nil {
@@ -315,6 +351,14 @@ func pairKey(from, to string) string { return from + "\x00" + to }
 func validInitiator(v string) bool {
 	switch v {
 	case InitiatorRunWorkflow, InitiatorHumanApproval, InitiatorExternalEvidence, InitiatorScheduled:
+		return true
+	}
+	return false
+}
+
+func validWorker(v string) bool {
+	switch v {
+	case WorkerAgent, WorkerHuman, WorkerExternal, WorkerScheduled:
 		return true
 	}
 	return false

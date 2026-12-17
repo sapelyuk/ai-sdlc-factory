@@ -1,6 +1,6 @@
 # SDLC State Machine — ai-sdlc-factory
 
-**Version 1.7 · 15.12.2026**
+**Version 1.9 · 17.12.2026**
 
 ## 1. Overview
 
@@ -15,23 +15,44 @@ Monitoring --> Research (feedback loop)
 
 ## 2. States
 
-| State | Responsible | Input artifacts | Output artifacts |
-|---|---|---|---|
-| `Idea` | PM | owner goal | problem description |
-| `Research` | Researcher | hypothesis | research report |
-| `Requirements` | PM + Analyst | research report | PRD, SLPr v1, user stories |
-| `RequirementsReview` | Reviewer + human | PRD, SLPr v1 | approve / reject |
-| `Design` | Designer | PRD | mockups, prototypes |
-| `Architecture` | Architect | PRD, SLPr | AM v1, C4 diagrams, ADR |
-| `ArchitectureReview` | Reviewer + Tech Lead | AM, ADR, diagrams | approve / reject |
-| `Planning` | PM + Architect | AM, PRD | epics, tasks, sprint |
-| `InDev` | Developer | tickets | branches, PRs, commits |
-| `CodeReview` | Reviewer + Architect | PR | approve / changes_requested |
-| `QA` | QA / SDET | PR + acceptance criteria | autotests, coverage report |
-| `Build` | DevOps | merged PR | image, RC, SBOM |
-| `Release` | Release Manager + human | RC | approve / reject |
-| `Deploy` | DevOps | approve | deployed environment |
-| `Monitoring` | DevOps + PM | metrics | reports, feedback tasks |
+| State | Worker | Responsible | Input artifacts | Output artifacts |
+|---|---|---|---|---|
+| `Idea` | `agent` | PM | owner goal | problem description |
+| `Research` | `agent` | Researcher | hypothesis | research report |
+| `Requirements` | `agent` | PM + Analyst | research report | PRD, SLPr v1, user stories |
+| `RequirementsReview` | `human` | Reviewer + human | PRD, SLPr v1 | approve / reject |
+| `Design` | `agent` | Designer | PRD | mockups, prototypes |
+| `Architecture` | `agent` | Architect | PRD, SLPr | AM v1, C4 diagrams, ADR |
+| `ArchitectureReview` | `human` | Reviewer + Tech Lead | AM, ADR, diagrams | approve / reject |
+| `Planning` | `agent` | PM + Architect | AM, PRD | epics, tasks, sprint |
+| `InDev` | `agent` | Developer | tickets | branches, PRs, commits |
+| `CodeReview` | `agent` | Reviewer + Architect | PR | approve / changes_requested |
+| `QA` | `agent` | QA / SDET | PR + acceptance criteria | autotests, coverage report |
+| `Build` | `external` | DevOps | merged PR | image, RC, SBOM |
+| `Release` | `human` | Release Manager + human | RC | approve / reject |
+| `Deploy` | `external` | DevOps | approve | deployed environment |
+| `Monitoring` | `scheduled` | DevOps + PM | metrics | reports, feedback tasks |
+
+### Worker classification (v1)
+
+Every state declares `worker` in `packages/contracts/state-machine/sdlc_transitions.json`;
+the column above mirrors it and the migration contract test fails on drift.
+`worker` classifies the work inside the state and the contract declares whether
+`RunWorkflow` spawns an agent child. `RunWorkflow` derives the spawn decision
+from this classification in #177 Part 2 (PR #216); until then the spawn decision
+still uses the hardcoded `agentStates` map:
+
+- `agent` — `RunWorkflow` spawns an agent child (idea, research, requirements, design, architecture, planning, in_dev, code_review, qa).
+- `human` — waits for a human decision in the approval queue (requirements_review, architecture_review, release).
+- `external` — waits for external evidence such as CI or deploy health (build, deploy).
+- `scheduled` — waits for a time-based trigger (monitoring).
+
+`worker` is **not** the organizational `Responsible` role of the table above or
+`slp-core.yaml` (which names the team role that owns the artifacts), and it is
+**not** the transition `initiator` (which describes the outgoing transition
+trigger). The two legitimately differ: `in_dev` has `worker = agent` (an agent
+writes the code), while its outgoing transition 3.9 has
+`initiator = external_evidence` (triggered by the CI result).
 
 ### Role I/O contract (v1)
 
@@ -208,6 +229,7 @@ conflict fails the workflow and is escalated to a human (issue #40).
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.9 | 17.12.2026 | Section 2: per-state `worker` classification (`agent` / `human` / `external` / `scheduled`) mirrored in `sdlc_transitions.json`; documented its distinction from the organizational `Responsible` role and the transition `initiator` (#177). |
 | 1.8 | 16.12.2026 | Section 10: `failed` also covers the `RunWorkflow` panic path (a deferred recover records `failed` before re-panicking, #198). |
 | 1.7 | 15.12.2026 | Section 4: gate implementation is the `RunWorkflow` → `WaitGate` path (`run_workflow.go`); section 10: a run/day budget abort maps to `runs.outcome='failed'` (#197, ADR-027 §3). |
 | 1.6 | 13.12.2026 | Section 10: outcome write invariant (no close while the outcome is unapplied, uncapped bounded-backoff retries, guard rejection is first-writer-wins); feedback-timeout exit recorded as `succeeded` (#190, ADR-027 §3). |

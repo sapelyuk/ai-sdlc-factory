@@ -29,10 +29,19 @@ type Transition struct {
 	Gate      string `json:"gate"`
 }
 
-// State is one SDLC status with its display label.
+// Worker classifications of a state (contract field "worker").
+const (
+	WorkerAgent     = "agent"
+	WorkerHuman     = "human"
+	WorkerExternal  = "external"
+	WorkerScheduled = "scheduled"
+)
+
+// State is one SDLC status with its display label and worker classification.
 type State struct {
-	ID    string `json:"id"`
-	Label string `json:"label"`
+	ID     string `json:"id"`
+	Label  string `json:"label"`
+	Worker string `json:"worker"`
 }
 
 // Contract is the parsed transition table plus its (from, to) lookup index.
@@ -50,8 +59,9 @@ var ErrInvalidContract = fmt.Errorf("statemachine: invalid contract")
 type wireContract struct {
 	Version string `json:"version"`
 	States  []struct {
-		ID    string `json:"id"`
-		Label string `json:"label"`
+		ID     string `json:"id"`
+		Label  string `json:"label"`
+		Worker string `json:"worker"`
 	} `json:"states"`
 	Transitions []struct {
 		ID        string  `json:"id"`
@@ -70,7 +80,7 @@ func Parse(data []byte) (*Contract, error) {
 	}
 	c := &Contract{Version: wire.Version}
 	for _, s := range wire.States {
-		c.States = append(c.States, State{ID: s.ID, Label: s.Label})
+		c.States = append(c.States, State{ID: s.ID, Label: s.Label, Worker: s.Worker})
 	}
 	for _, t := range wire.Transitions {
 		gate := ""
@@ -146,6 +156,10 @@ func (c *Contract) Validate() error {
 		if known[s.ID] {
 			return fmt.Errorf("statemachine: duplicate state %q: %w", s.ID, ErrInvalidContract)
 		}
+		if !validWorker(s.Worker) {
+			return fmt.Errorf("statemachine: state %q: unknown worker %q: %w",
+				s.ID, s.Worker, ErrInvalidContract)
+		}
 		known[s.ID] = true
 	}
 	byPair := make(map[string]Transition, len(c.Transitions))
@@ -192,4 +206,30 @@ func (c *Contract) HasState(id string) bool {
 	return false
 }
 
+// Worker returns the worker classification of a state, empty when it is unknown.
+func (c *Contract) Worker(id string) string {
+	if c == nil {
+		return ""
+	}
+	for _, s := range c.States {
+		if s.ID == id {
+			return s.Worker
+		}
+	}
+	return ""
+}
+
+// IsAgentState reports whether the workflow spawns an agent child in id.
+func (c *Contract) IsAgentState(id string) bool {
+	return c.Worker(id) == WorkerAgent
+}
+
 func pairKey(from, to string) string { return from + "\x00" + to }
+
+func validWorker(v string) bool {
+	switch v {
+	case WorkerAgent, WorkerHuman, WorkerExternal, WorkerScheduled:
+		return true
+	}
+	return false
+}

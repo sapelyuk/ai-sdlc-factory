@@ -31,7 +31,7 @@ import (
 // CI evidence. "build" is not an agent state, so no child workflow is spawned.
 const blockedExternalEvidenceContract = `{
 	"version": "1.0",
-	"states": [{"id": "build"}, {"id": "release"}],
+	"states": [{"id": "build", "worker": "external"}, {"id": "release", "worker": "human"}],
 	"transitions": [
 		{"id": "3.12", "from": "build", "to": "release", "initiator": "external_evidence", "gate": "ci_green", "condition": "ci green", "error": {"status": "stay_in_state", "audit": true, "escalation": "none"}}
 	]
@@ -41,7 +41,7 @@ const blockedExternalEvidenceContract = `{
 // approval gate. "requirements_review" is not an agent state.
 const blockedGateContract = `{
 	"version": "1.0",
-	"states": [{"id": "requirements_review"}, {"id": "design"}],
+	"states": [{"id": "requirements_review", "worker": "human"}, {"id": "design", "worker": "agent"}],
 	"transitions": [
 		{"id": "3.4", "from": "requirements_review", "to": "design", "initiator": "human_approval", "gate": "requirements_approved", "condition": "approved", "error": {"status": "stay_in_state", "audit": true, "escalation": "none"}}
 	]
