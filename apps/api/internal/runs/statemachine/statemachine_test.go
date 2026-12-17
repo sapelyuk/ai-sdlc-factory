@@ -83,8 +83,10 @@ func TestHasState(t *testing.T) {
 }
 
 func TestParseRejectsMalformedContract(t *testing.T) {
+	if _, err := Parse([]byte("{")); err == nil {
+		t.Fatal("Parse() error = nil, want a parse error")
+	}
 	cases := map[string]string{
-		"invalid json":        `{`,
 		"missing version":     `{"states":[{"id":"idea","label":"Idea","worker":"agent"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
 		"no states":           `{"version":"1.0","states":[],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
 		"no transitions":      `{"version":"1.0","states":[{"id":"idea","label":"Idea","worker":"agent"}],"transitions":[]}`,
@@ -99,8 +101,8 @@ func TestParseRejectsMalformedContract(t *testing.T) {
 	}
 	for name, payload := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Parse([]byte(payload)); err == nil {
-				t.Fatal("Parse() error = nil, want an invalid contract error")
+			if _, err := Parse([]byte(payload)); !errors.Is(err, ErrInvalidContract) {
+				t.Fatalf("Parse() error = %v, want ErrInvalidContract", err)
 			}
 		})
 	}
