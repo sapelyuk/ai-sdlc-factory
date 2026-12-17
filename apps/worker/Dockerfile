@@ -1,5 +1,5 @@
 # Build stage
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27.1-alpine AS builder
 
 # The app resolves the shared SDK through a `replace` directive that points at
 # ../../packages/sdk-go, so the build tree has to keep that relative layout.

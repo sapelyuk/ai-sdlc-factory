@@ -41,7 +41,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.x'
+          go-version: '1.27.1'
           cache: true
           cache-dependency-path: ${{ matrix.app.dir }}/go.sum
 
@@ -80,7 +80,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.x'
+          go-version: '1.27.1'
           cache: true
           cache-dependency-path: ${{ matrix.app.dir }}/go.sum
 
@@ -244,7 +244,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.x'
+          go-version: '1.27.1'
           cache: true
           cache-dependency-path: ${{ matrix.app.dir }}/go.sum
 
@@ -410,7 +410,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.x'
+          go-version: '1.27.1'
           cache: true
           cache-dependency-path: apps/sandbox-manager/go.sum
 
@@ -500,7 +500,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.x'
+          go-version: '1.27.1'
           cache: true
           cache-dependency-path: |
             apps/api/go.sum
@@ -542,7 +542,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.x'
+          go-version: '1.27.1'
           cache: true
           cache-dependency-path: migrations/tests/go.sum
 

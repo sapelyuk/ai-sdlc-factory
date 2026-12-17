@@ -1,6 +1,6 @@
 module github.com/sapelyuk/ai-sdlc-factory/apps/sandbox-manager
 
-go 1.26.0
+go 1.27.1
 
 require (
 	github.com/docker/docker v28.5.2+incompatible

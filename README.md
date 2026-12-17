@@ -69,7 +69,7 @@ SLP v0 is loaded with `cd apps/api && go run ./cmd/seed`; set `SEED_WORKSPACE_ID
 
 ## Stack
 
-- **Backend:** Go 1.26+ (chi/echo, Temporal SDK, NATS, OTel)
+- **Backend:** Go 1.27+ (chi/echo, Temporal SDK, NATS, OTel)
 - **Frontend:** TypeScript + React 18+, Vite, Tailwind + shadcn/ui
 - **Data:** PostgreSQL 18 + pgvector, Silo (S3), NATS JetStream
 - **Infrastructure:** Docker Compose → Kubernetes (Helm)

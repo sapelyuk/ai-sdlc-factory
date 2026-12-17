@@ -1,6 +1,6 @@
 module github.com/sapelyuk/ai-sdlc-factory/migrations
 
-go 1.26
+go 1.27.1
 
 require (
 	github.com/jackc/pgx/v5 v5.7.1
