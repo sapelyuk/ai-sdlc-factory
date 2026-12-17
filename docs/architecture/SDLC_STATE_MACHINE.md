@@ -37,10 +37,9 @@ Monitoring --> Research (feedback loop)
 
 Every state declares `worker` in `packages/contracts/state-machine/sdlc_transitions.json`;
 the column above mirrors it and the migration contract test fails on drift.
-`worker` classifies the work inside the state and the contract declares whether
-`RunWorkflow` spawns an agent child. `RunWorkflow` derives the spawn decision
-from this classification in #177 Part 2 (PR #216); until then the spawn decision
-still uses the hardcoded `agentStates` map:
+`worker` classifies the work inside the state and the contract is the single
+source of truth for the `RunWorkflow` spawn decision: `RunWorkflow` derives
+whether to spawn an agent child from the contract `worker` field:
 
 - `agent` — `RunWorkflow` spawns an agent child (idea, research, requirements, design, architecture, planning, in_dev, code_review, qa).
 - `human` — waits for a human decision in the approval queue (requirements_review, architecture_review, release).
