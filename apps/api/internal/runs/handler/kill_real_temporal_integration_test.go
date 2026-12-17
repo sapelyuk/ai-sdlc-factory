@@ -55,6 +55,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	temporalclient "go.temporal.io/sdk/client"
 
+	approvalsrepo "github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/approvals/repository"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/identity"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/api/internal/runs/domain"
@@ -148,7 +149,7 @@ func TestKillRun_RealTemporalIntegration(t *testing.T) {
 
 	// ── 2. The real worker as a subprocess ───────────────────────────
 	taskQueue := "kill-e2e-" + uuid.NewString()
-	startKillTestWorker(t, root, temporalHost, dsn, taskQueue, contractPath)
+	worker := startKillTestWorker(t, root, temporalHost, dsn, taskQueue, contractPath)
 
 	// ── 3. The API side, in-process: real repository, real Temporal
 	// client provider (the production lazy dialer), real audit log.
@@ -170,6 +171,7 @@ func TestKillRun_RealTemporalIntegration(t *testing.T) {
 		contract,
 		taskQueue,
 		sdkaudit.NewLogger(pool),
+		approvalsrepo.NewPostgresApprovalRepository(pool, sdkaudit.NewLogger(pool)),
 	)
 	router := killTestRouter(h)
 
@@ -181,6 +183,8 @@ func TestKillRun_RealTemporalIntegration(t *testing.T) {
 	runID := runs.RunID(killWorkspace, key)
 	seedKillTestWorkspace(t, ctx, pool)
 	seedKillTestRun(t, ctx, pool, runID, "build")
+	pendingApprovalID := seedKillTestApproval(t, ctx, pool, runID, "pending")
+	approvedApprovalID := seedKillTestApproval(t, ctx, pool, runID, "approved")
 
 	if _, err := observer.ExecuteWorkflow(ctx, temporalclient.StartWorkflowOptions{
 		ID:                    "run-" + runID.String(),
@@ -202,6 +206,13 @@ func TestKillRun_RealTemporalIntegration(t *testing.T) {
 	}
 	t.Log("run parked in the external-evidence wait (status=build)")
 
+	// Stop the worker before the kill so the Temporal server accepts the
+	// cancel but cannot dispatch the workflow task: the execution stays open
+	// in the terminating window and runs.outcome stays 'running'
+	// deterministically. It is restarted after the re-kill so the pending
+	// cancellation is processed and the execution closes as CANCELED.
+	worker.Stop()
+
 	// ── 5. Kill: 202 {status: terminating, run_id} ───────────────────
 	target := "/api/v1/runs/" + runID.String()
 	killStart := time.Now()
@@ -217,6 +228,57 @@ func TestKillRun_RealTemporalIntegration(t *testing.T) {
 		t.Fatalf("kill body = %+v, want {terminating %s}", accepted, runID)
 	}
 	t.Logf("POST /kill -> 202 %s", strings.TrimSpace(killRec.Body.String()))
+
+	// The successful kill expired only the pending approvals of the run and
+	// audited one approval_expired event (ADR-028 §5, issue #188).
+	for _, tc := range []struct {
+		id   uuid.UUID
+		want string
+	}{{pendingApprovalID, "expired"}, {approvedApprovalID, "approved"}} {
+		var got string
+		if err := pool.QueryRow(ctx, `SELECT status FROM approvals WHERE id = $1`, tc.id).Scan(&got); err != nil {
+			t.Fatalf("read approval %s: %v", tc.id, err)
+		}
+		if got != tc.want {
+			t.Fatalf("approval %s status = %q, want %q", tc.id, got, tc.want)
+		}
+	}
+	if n := countApprovalExpiredAudit(t, ctx, pool, pendingApprovalID); n != 1 {
+		t.Fatalf("approval_expired audit records = %d, want 1", n)
+	}
+
+	// ── 5a. Re-kill while the execution is still open (terminating window) ──
+	// With the worker stopped the execution is still open and the run row
+	// still reads outcome='running', so the immediate re-kill takes the 202
+	// terminating path again and re-runs expiry. Seed a fresh pending approval
+	// after the first 202 so the re-kill's expiry has a row to expire.
+	secondPendingID := seedKillTestApproval(t, ctx, pool, runID, "pending")
+	reKillRec := killTestRequest(router, http.MethodPost, target+"/kill",
+		`{"reason":"re-kill in terminating window"}`)
+	if reKillRec.Code != http.StatusAccepted {
+		t.Fatalf("re-kill status = %d, want 202: %s", reKillRec.Code, reKillRec.Body.String())
+	}
+	var reAccepted domain.KillAccepted
+	if err := json.Unmarshal(reKillRec.Body.Bytes(), &reAccepted); err != nil {
+		t.Fatalf("decode the re-kill 202 body %q: %v", reKillRec.Body.String(), err)
+	}
+	if reAccepted.Status != "terminating" || reAccepted.RunID != runID {
+		t.Fatalf("re-kill body = %+v, want {terminating %s}", reAccepted, runID)
+	}
+	var seededStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM approvals WHERE id = $1`, secondPendingID).Scan(&seededStatus); err != nil {
+		t.Fatalf("read seeded approval %s: %v", secondPendingID, err)
+	}
+	if seededStatus != "expired" {
+		t.Fatalf("seeded approval %s status = %q, want expired", secondPendingID, seededStatus)
+	}
+	if n := countApprovalExpiredAudit(t, ctx, pool, secondPendingID); n != 1 {
+		t.Fatalf("seeded approval_expired audit records = %d, want 1", n)
+	}
+	t.Logf("re-kill in terminating window -> 202; seeded approval %s expired", secondPendingID)
+
+	// Let the restarted worker process the pending cancellation.
+	worker.Start()
 
 	// The cancel really reached Temporal: the execution closes as CANCELED.
 	if err := waitForWorkflowCanceled(ctx, observer, "run-"+runID.String(), 2*time.Minute); err != nil {
@@ -378,49 +440,78 @@ func waitForTemporalServing(t *testing.T, host string) {
 
 // ── worker subprocess ──────────────────────────────────────────────
 
+// killTestWorker is the real worker subprocess. It can be stopped and started
+// again on the same task queue so the test can hold an execution open in the
+// terminating window: with no worker polling, Temporal accepts the cancel but
+// cannot dispatch the workflow task.
+type killTestWorker struct {
+	t      *testing.T
+	root   string
+	binary string
+	env    []string
+	logs   *syncBuffer
+	cmd    *exec.Cmd
+}
+
 // startKillTestWorker builds the real worker binary and runs it as a child
 // process. A prebuilt binary (rather than `go run`) is used deliberately: the
-// process tree stays a single command, so the cleanup can kill and reap the
+// process tree stays a single command, so the test can kill and reap the
 // worker itself instead of chasing the child `go run` spawns.
-func startKillTestWorker(t *testing.T, root, temporalHost, dsn, taskQueue, contractPath string) {
+func startKillTestWorker(t *testing.T, root, temporalHost, dsn, taskQueue, contractPath string) *killTestWorker {
 	t.Helper()
 
-	binary := buildKillTestWorker(t, root)
-	logs := &syncBuffer{}
-
-	cmd := exec.Command(binary)
-	cmd.Dir = root
-	cmd.Env = killTestEnv(map[string]string{
-		"TEMPORAL_HOST":          temporalHost,
-		"AI_TEMPORAL_TASK_QUEUE": taskQueue,
-		"DATABASE_URL":           dsn,
-		// The worker resolves the transition table from this path (issue #169
-		// Stage 3); the test runs from apps/api, so the default relative path
-		// would not resolve.
-		"SDLC_CONTRACT_PATH": contractPath,
-		// NATS and the gateways are optional by design (cmd/main.go degrades to
-		// a no-op publisher and builds lazy HTTP clients). Pointing NATS at a
-		// closed port proves the degrade path and keeps the test independent of
-		// whatever else runs on the developer machine.
-		"AI_NATS_URL": "nats://127.0.0.1:1",
-	})
-	cmd.Stdout = logs
-	cmd.Stderr = logs
-
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start the worker subprocess: %v", err)
+	w := &killTestWorker{
+		t:      t,
+		root:   root,
+		binary: buildKillTestWorker(t, root),
+		logs:   &syncBuffer{},
+		env: killTestEnv(map[string]string{
+			"TEMPORAL_HOST":          temporalHost,
+			"AI_TEMPORAL_TASK_QUEUE": taskQueue,
+			"DATABASE_URL":           dsn,
+			// The worker resolves the transition table from this path (issue #169
+			// Stage 3); the test runs from apps/api, so the default relative path
+			// would not resolve.
+			"SDLC_CONTRACT_PATH": contractPath,
+			// NATS and the gateways are optional by design (cmd/main.go degrades to
+			// a no-op publisher and builds lazy HTTP clients). Pointing NATS at a
+			// closed port proves the degrade path and keeps the test independent of
+			// whatever else runs on the developer machine.
+			"AI_NATS_URL": "nats://127.0.0.1:1",
+		}),
 	}
-	t.Cleanup(func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		// The worker blocks forever by design, so it only exits because of the
-		// Kill above: the exit error is expected and not a test failure.
-		_ = cmd.Wait()
-		if t.Failed() {
-			t.Logf("worker output:\n%s", logs.String())
-		}
-	})
+	w.Start()
+	t.Cleanup(w.Stop)
+	return w
+}
+
+// Start launches the worker subprocess.
+func (w *killTestWorker) Start() {
+	w.t.Helper()
+	cmd := exec.Command(w.binary)
+	cmd.Dir = w.root
+	cmd.Env = w.env
+	cmd.Stdout = w.logs
+	cmd.Stderr = w.logs
+	if err := cmd.Start(); err != nil {
+		w.t.Fatalf("start the worker subprocess: %v", err)
+	}
+	w.cmd = cmd
+}
+
+// Stop kills the worker subprocess and reaps it. The worker blocks forever by
+// design, so it only exits because of the Kill: the exit error is expected and
+// not a test failure. Stop is idempotent.
+func (w *killTestWorker) Stop() {
+	if w.cmd == nil || w.cmd.Process == nil {
+		return
+	}
+	_ = w.cmd.Process.Kill()
+	_ = w.cmd.Wait()
+	w.cmd = nil
+	if w.t.Failed() {
+		w.t.Logf("worker output:\n%s", w.logs.String())
+	}
 }
 
 // buildKillTestWorker compiles apps/worker/cmd into a temporary directory.
@@ -511,6 +602,33 @@ func waitForRunParked(ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, 
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
+}
+
+// seedKillTestApproval inserts one approval row of the run in the given status
+// and returns its id.
+func seedKillTestApproval(t *testing.T, ctx context.Context, pool *pgxpool.Pool, runID uuid.UUID, status string) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO approvals (id, workspace_id, gate_name, status, requested_by, risk_level, workflow_id, run_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		id, killWorkspace, "human_approval", status, killAuthor, "R3", "run-"+runID.String(), runID); err != nil {
+		t.Fatalf("seed approval row: %v", err)
+	}
+	return id
+}
+
+// countApprovalExpiredAudit counts the approval_expired records of one approval.
+func countApprovalExpiredAudit(t *testing.T, ctx context.Context, pool *pgxpool.Pool, approvalID uuid.UUID) int {
+	t.Helper()
+	var count int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM audit_log
+		WHERE workspace_id = $1 AND action = $2 AND resource_id = $3`,
+		killWorkspace, sdkaudit.ActionApprovalExpired, approvalID.String()).Scan(&count); err != nil {
+		t.Fatalf("read the approval_expired audit records: %v", err)
+	}
+	return count
 }
 
 // countKillAudit counts the run_killed records the handler appended.

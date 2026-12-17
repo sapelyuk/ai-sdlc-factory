@@ -631,10 +631,23 @@ The platform has no REST endpoint for listing runs or recording state transition
    fail-closed — an audit failure returns `500` and no kill is sent. The actor
    is the authenticated principal (`human:<uuid>`), never taken from the
    request body; the idempotency key is `run_killed:<run_id>`.
+   Expiry: only after `CancelWorkflow` succeeds, the API expires the run's
+   pending approvals (`status = 'expired'`, conditional on `pending` so decided
+   rows are untouched and a repeated kill in the terminating window is an
+   idempotent no-op) and appends one `approval_expired` audit event per expired
+   row (actor `system:api`, idempotency key `approval_expired:<approval_id>`,
+   details `run_id`, `workflow_id`, `gate_name`, `requested_by`, `risk_level`,
+   `previous_status: "pending"`, `trigger: "run_killed"`,
+   `kill_idempotency_key: "run_killed:<run_id>"`, `killed_by: <human actor>`).
+   A failed cancel (`503`) never expires approvals. The expiry audit is
+   appended after the expiry transaction commits (approvals-repository
+   precedent) and is not fail-closed: its failure is logged and does not undo
+   the accepted kill.
    Known limitations (tracked as follow-ups): `stage_runs` / `task_runs` rows
-   stay `running`; pending approvals are not expired; cancellation is
-   cooperative (a pending cancel is delivered only when the worker is up — the
-   run cannot progress without the worker anyway).
+   stay `running`; the kill path now expires pending approvals, but non-kill
+   terminal paths (error, panic, budget abort) leave them pending; cancellation
+   is cooperative (a pending cancel is delivered only when the worker is up —
+   the run cannot progress without the worker anyway).
    Delivery plan: two PRs — the worker PR first (cancellation handler +
    `UpdateRunOutcome`), the API PR second (#137 is the umbrella issue).
    Temporal environment: reuse `TEMPORAL_HOST` and the default namespace (as
@@ -660,6 +673,7 @@ The platform has no REST endpoint for listing runs or recording state transition
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.18 | 16.12.2026 | ADR-028 §5: kill switch expires pending approvals of the killed run after a successful `CancelWorkflow` (pending-only, idempotent, `approval_expired` audit) and documents non-kill terminal paths as the remaining limitation (issue #188). |
 | 1.17 | 16.12.2026 | ADR-027 §3: panic handling — a deferred `recover` in the `RunWorkflow` body coroutine records `failed` through the same guarded `recordOutcome` writer on a disconnected context before re-panicking unchanged; replay is deterministic; if the kill already recorded `cancelled`, the store guard rejects the `failed` write and the re-panic proceeds (issue #198). |
 | 1.16 | 13.12.2026 | ADR-027 §3: the terminal-outcome write is awaited with uncapped, bounded-backoff retries — `RunWorkflow` (and the kill path) does not close while the outcome is unapplied; a guard rejection is first-writer-wins and not an error. Supersedes PR #192's 3-attempt swallow for the shared writer (issue #190). |
 | 1.15 | 12.12.2026 | ADR-027 §3: `RunWorkflow` writes the terminal outcome on every exit path — `succeeded` on normal completion, `failed` on failure completion (issue #190), through the same `UpdateRunOutcome` activity and `WHERE outcome = 'running'` guard, awaited before the workflow returns; synced SDLC_STATE_MACHINE.md §10. |
