@@ -554,8 +554,9 @@ func runAgentChild(
 		WorkflowID: fmt.Sprintf("task-run-%s", taskRunID),
 	})
 	// A kill propagates to this child through the context scope (not
-	// ParentClosePolicy). The DB stage_runs/task_runs rows stay "running" — a
-	// known limitation tracked in #189.
+	// ParentClosePolicy). DB stage_runs rows stay "pending" and task_runs rows
+	// are not created by production code — tracked in #212 until the stage/task
+	// status writers are wired.
 	// Only the task-level pair is forwarded: the run/day limits of RunInput
 	// stay aggregate-only, so a child must never see the run budget as its own
 	// per-task override. The task-level pair is defined by SYSTEM_DESIGN.md §7
@@ -699,8 +700,9 @@ func returnToSender(
 		WorkflowID: fmt.Sprintf("task-run-%s", taskRunID),
 	})
 	// A kill propagates to this rework child through the context scope (not
-	// ParentClosePolicy). The DB stage_runs/task_runs rows stay "running" — a
-	// known limitation tracked in #189.
+	// ParentClosePolicy). DB stage_runs rows stay "pending" and task_runs rows
+	// are not created by production code — tracked in #212 until the stage/task
+	// status writers are wired.
 	// Same rule as runAgentChild: only the task-level pair is forwarded, the
 	// run/day limits stay aggregate-only. The task-level pair is defined by
 	// SYSTEM_DESIGN.md §7 (max_cost_usd / max_steps, task level) and
