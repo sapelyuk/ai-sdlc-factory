@@ -46,11 +46,11 @@ func fullContractPath() string {
 const minimalContract = `{
 	"version": "1.0",
 	"states": [
-		{"id": "idea", "label": "Idea"},
-		{"id": "research", "label": "Research"},
-		{"id": "requirements", "label": "Requirements"},
-		{"id": "requirements_review", "label": "RequirementsReview"},
-		{"id": "design", "label": "Design"}
+		{"id": "idea", "label": "Idea", "worker": "agent"},
+		{"id": "research", "label": "Research", "worker": "agent"},
+		{"id": "requirements", "label": "Requirements", "worker": "agent"},
+		{"id": "requirements_review", "label": "RequirementsReview", "worker": "human"},
+		{"id": "design", "label": "Design", "worker": "agent"}
 	],
 	"transitions": [
 		{"id": "3.1", "from": "idea", "to": "research", "initiator": "run_workflow", "gate": null, "condition": "captured", "error": {"status": "stay_in_state", "audit": true, "escalation": "none"}},
@@ -154,29 +154,41 @@ func TestRunWorkflowSuite(t *testing.T) {
 	suite.Run(t, new(RunWorkflowSuite))
 }
 
-// TestAgentStatesInvariant pins the agent-state set against an explicitly
-// enumerated list. The set is NOT derived from the contract: the SDLC contract
-// does not yet carry an "executed by agent" attribute, so widening the set (or
-// renaming a status) must turn into a failing test here rather than a silent
-// behaviour change. Owner-approved follow-up: extend the contract schema with
-// that attribute (reviewer finding M5 on PR #176).
+// TestAgentStatesInvariant pins the contract-derived agent-state set against
+// an explicitly enumerated list. The contract worker field is the single source
+// of truth, so widening the set (or renaming a status) must turn into a failing
+// test here rather than a silent behaviour change.
 func TestAgentStatesInvariant(t *testing.T) {
+	data, err := os.ReadFile(fullContractPath())
+	if err != nil {
+		t.Fatalf("read contract: %v", err)
+	}
+	contract, err := statemachine.Parse(data)
+	if err != nil {
+		t.Fatalf("parse contract: %v", err)
+	}
+	got := make(map[string]bool)
+	for _, s := range contract.States {
+		if contract.IsAgentState(s.ID) {
+			got[s.ID] = true
+		}
+	}
 	want := map[string]bool{
 		"idea": true, "research": true, "requirements": true, "design": true,
 		"architecture": true, "planning": true, "in_dev": true,
 		"code_review": true, "qa": true,
 	}
-	if len(agentStates) != len(want) {
-		t.Errorf("agentStates has %d entries, want %d: %v", len(agentStates), len(want), agentStates)
+	if len(got) != len(want) {
+		t.Errorf("contract agent states has %d entries, want %d: %v", len(got), len(want), got)
 	}
 	for k := range want {
-		if !agentStates[k] {
-			t.Errorf("agentStates must contain %q", k)
+		if !got[k] {
+			t.Errorf("contract agent states must contain %q", k)
 		}
 	}
-	for k := range agentStates {
+	for k := range got {
 		if !want[k] {
-			t.Errorf("agentStates must not contain %q", k)
+			t.Errorf("contract agent states must not contain %q", k)
 		}
 	}
 }
@@ -633,7 +645,7 @@ func (s *RunWorkflowSuite) TestAC3_FeedbackLoop() {
 	// budget (max one cycle) is the only thing that stops the loop.
 	s.contractJSON = []byte(`{
 		"version":"1.0",
-		"states":[{"id":"monitoring"},{"id":"research"}],
+		"states":[{"id":"monitoring","worker":"scheduled"},{"id":"research","worker":"agent"}],
 		"transitions":[
 			{"id":"3.14","from":"monitoring","to":"research","initiator":"scheduled","gate":null,"condition":"feedback task","error":{"status":"stay_in_state","audit":true,"escalation":"none"}},
 			{"id":"3.99","from":"research","to":"monitoring","initiator":"scheduled","gate":null,"condition":"report","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}
@@ -691,7 +703,7 @@ func (s *RunWorkflowSuite) TestAC3_FeedbackLoop() {
 func (s *RunWorkflowSuite) TestAC3_SecondCycleResearchStageRun() {
 	s.contractJSON = []byte(`{
 		"version":"1.0",
-		"states":[{"id":"monitoring"},{"id":"research"}],
+		"states":[{"id":"monitoring","worker":"scheduled"},{"id":"research","worker":"agent"}],
 		"transitions":[
 			{"id":"3.14","from":"monitoring","to":"research","initiator":"scheduled","gate":null,"condition":"feedback task","error":{"status":"stay_in_state","audit":true,"escalation":"none"}},
 			{"id":"3.99","from":"research","to":"monitoring","initiator":"scheduled","gate":null,"condition":"report","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}
@@ -741,7 +753,7 @@ func (s *RunWorkflowSuite) TestAC3_SecondCycleResearchStageRun() {
 func (s *RunWorkflowSuite) TestAC3_FeedbackTimeout() {
 	s.contractJSON = []byte(`{
 		"version":"1.0",
-		"states":[{"id":"monitoring"},{"id":"research"}],
+		"states":[{"id":"monitoring","worker":"scheduled"},{"id":"research","worker":"agent"}],
 		"transitions":[
 			{"id":"3.14","from":"monitoring","to":"research","initiator":"scheduled","gate":null,"condition":"feedback task","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}
 		]
@@ -789,7 +801,7 @@ func (s *RunWorkflowSuite) TestAC3_FeedbackTimeout() {
 func (s *RunWorkflowSuite) TestAC3_FeedbackIllegalThenLegal() {
 	s.contractJSON = []byte(`{
 		"version":"1.0",
-		"states":[{"id":"monitoring"},{"id":"research"}],
+		"states":[{"id":"monitoring","worker":"scheduled"},{"id":"research","worker":"agent"}],
 		"transitions":[
 			{"id":"3.14","from":"monitoring","to":"research","initiator":"scheduled","gate":null,"condition":"feedback task","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}
 		]
@@ -835,7 +847,7 @@ func (s *RunWorkflowSuite) TestAC5_IllegalCommand() {
 	// Contract with an external_evidence transition so we can signal.
 	s.contractJSON = []byte(`{
 		"version":"1.0",
-		"states":[{"id":"in_dev"},{"id":"code_review"}],
+		"states":[{"id":"in_dev","worker":"agent"},{"id":"code_review","worker":"agent"}],
 		"transitions":[{"id":"3.9","from":"in_dev","to":"code_review","initiator":"external_evidence","gate":"ci_green","condition":"ci green","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]
 	}`)
 	s.createRunOut.Status = "in_dev"
@@ -883,7 +895,7 @@ func (s *RunWorkflowSuite) TestCmdRejectedDistinctKeysAndFields() {
 	// No-gate external_evidence transition: gate will be "" in the audit record.
 	s.contractJSON = []byte(`{
 		"version":"1.0",
-		"states":[{"id":"in_dev"},{"id":"code_review"}],
+		"states":[{"id":"in_dev","worker":"agent"},{"id":"code_review","worker":"agent"}],
 		"transitions":[{"id":"3.9","from":"in_dev","to":"code_review","initiator":"external_evidence","gate":null,"condition":"ci done","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]
 	}`)
 	s.createRunOut.Status = "in_dev"
@@ -970,7 +982,7 @@ func (s *RunWorkflowSuite) TestConflictRetriesExhausted() {
 	// without spawning children, so the bound is the only exit.
 	s.contractJSON = []byte(`{
 		"version":"1.0",
-		"states":[{"id":"requirements_review"},{"id":"design"}],
+		"states":[{"id":"requirements_review","worker":"human"},{"id":"design","worker":"agent"}],
 		"transitions":[{"id":"3.4","from":"requirements_review","to":"design","initiator":"run_workflow","gate":null,"condition":"approved","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]
 	}`)
 	s.createRunOut.Status = "requirements_review"
@@ -1165,7 +1177,7 @@ func (s *RunWorkflowSuite) TestCancelWhileRunningWritesOutcome() {
 	// channel and never completes on its own.
 	s.contractJSON = []byte(`{
 		"version":"1.0",
-		"states":[{"id":"build"},{"id":"release"}],
+		"states":[{"id":"build","worker":"external"},{"id":"release","worker":"human"}],
 		"transitions":[{"id":"3.12","from":"build","to":"release","initiator":"external_evidence","gate":"ci_green","condition":"ci green","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]
 	}`)
 	s.createRunOut.Status = "build"
@@ -1198,7 +1210,7 @@ func (s *RunWorkflowSuite) TestCancelWhileRunningWritesOutcome() {
 func (s *RunWorkflowSuite) TestCancelDuringWaitGateWritesOutcome() {
 	s.contractJSON = []byte(`{
 		"version":"1.0",
-		"states":[{"id":"requirements_review"},{"id":"design"}],
+		"states":[{"id":"requirements_review","worker":"human"},{"id":"design","worker":"agent"}],
 		"transitions":[{"id":"3.4","from":"requirements_review","to":"design","initiator":"human_approval","gate":"requirements_approved","condition":"approved","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]
 	}`)
 	s.createRunOut.Status = "requirements_review"
@@ -1454,7 +1466,7 @@ func (s *RunWorkflowSuite) TestRunAgentChild_PassesEffectiveLimits() {
 // "max steps 0 reached" production failure: the limits arrive from the
 // RunInput and the agent step loop executes at least once (issue #197).
 func (s *RunWorkflowSuite) TestRunWorkflow_RealChildReachesAgentStep() {
-	s.contractJSON = []byte(`{"version":"1.0","states":[{"id":"idea","label":"Idea"},{"id":"research","label":"Research"}],"transitions":[{"id":"3.1","from":"idea","to":"research","initiator":"run_workflow","gate":null,"condition":"captured","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]}`)
+	s.contractJSON = []byte(`{"version":"1.0","states":[{"id":"idea","label":"Idea","worker":"agent"},{"id":"research","label":"Research","worker":"agent"}],"transitions":[{"id":"3.1","from":"idea","to":"research","initiator":"run_workflow","gate":null,"condition":"captured","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]}`)
 	s.realChild = true
 	var steps atomic.Int32
 	s.env.RegisterActivityWithOptions(func(_ context.Context, _ agent.StepInput) (*agent.StepResult, error) {
@@ -1547,7 +1559,7 @@ func (s *RunWorkflowSuite) TestConflictRereadFailureWritesFailedOutcome() {
 func (s *RunWorkflowSuite) TestFeedbackDeadlineWritesSucceededOutcome() {
 	s.contractJSON = []byte(`{
 		"version":"1.0",
-		"states":[{"id":"monitoring"},{"id":"research"}],
+		"states":[{"id":"monitoring","worker":"scheduled"},{"id":"research","worker":"agent"}],
 		"transitions":[
 			{"id":"3.14","from":"monitoring","to":"research","initiator":"scheduled","gate":null,"condition":"feedback task","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}
 		]
@@ -1617,7 +1629,7 @@ func (s *RunWorkflowSuite) TestCancelDuringOutcomeWriteKeepsSucceededOutcome() {
 func (s *RunWorkflowSuite) TestCancelAfterSuccessIsGuardRejected() {
 	s.contractJSON = []byte(`{
 		"version":"1.0",
-		"states":[{"id":"build"},{"id":"release"}],
+		"states":[{"id":"build","worker":"external"},{"id":"release","worker":"human"}],
 		"transitions":[{"id":"3.12","from":"build","to":"release","initiator":"external_evidence","gate":"ci_green","condition":"ci green","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}]
 	}`)
 	s.createRunOut.Status = "build"

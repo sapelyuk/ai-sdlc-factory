@@ -13,7 +13,7 @@ import (
 // validContractJSON is the smallest contract that passes statemachine.Validate.
 const validContractJSON = `{
 	"version": "1.0",
-	"states": [{"id": "idea"}, {"id": "research"}],
+	"states": [{"id": "idea", "worker": "agent"}, {"id": "research", "worker": "agent"}],
 	"transitions": [
 		{"id": "3.1", "from": "idea", "to": "research", "initiator": "run_workflow",
 		 "gate": null, "condition": "captured",

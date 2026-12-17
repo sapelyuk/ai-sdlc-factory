@@ -20,8 +20,9 @@ type sdlcContract struct {
 }
 
 type sdlcState struct {
-	ID    string `json:"id"`
-	Label string `json:"label"`
+	ID     string `json:"id"`
+	Label  string `json:"label"`
+	Worker string `json:"worker"`
 }
 
 type sdlcTransition struct {
@@ -128,6 +129,16 @@ func TestSDLCContractTransitions(t *testing.T) {
 		"max_rounds":        true,
 		"max_steps_or_cost": true,
 	}
+	allowedWorkers := map[string]bool{
+		"agent":     true,
+		"human":     true,
+		"external":  true,
+		"scheduled": true,
+	}
+	for _, state := range contract.States {
+		assert.True(t, allowedWorkers[state.Worker],
+			"state %q: unknown worker %q", state.ID, state.Worker)
+	}
 
 	outgoing := make(map[string]string, len(contract.Transitions))
 	seenIDs := make(map[string]bool, len(contract.Transitions))
@@ -162,6 +173,35 @@ func TestSDLCContractTransitions(t *testing.T) {
 	}
 	assert.Equal(t, "research", outgoing["monitoring"], "feedback loop Monitoring -> Research")
 	assert.Len(t, outgoing, 15, "every state except the feedback target must have one outgoing transition")
+}
+
+// TestSDLCStateWorkersMatchDoc verifies that the worker column of section 2 in
+// SDLC_STATE_MACHINE.md mirrors the worker field of every contract state.
+func TestSDLCStateWorkersMatchDoc(t *testing.T) {
+	contract := loadSDLCContract(t)
+	doc := readRepoFile(t, "docs/architecture/SDLC_STATE_MACHINE.md")
+	section2 := extractMarkdownSection(t, doc, "## 2. States")
+
+	rowRe := regexp.MustCompile("(?m)^\\|\\s*`([A-Za-z]+)`\\s*\\|\\s*`([a-z_]+)`\\s*\\|")
+	rows := rowRe.FindAllStringSubmatch(section2, -1)
+	require.Len(t, rows, 15, "section 2 must contain 15 state rows with a worker column")
+
+	labelToID := make(map[string]string, len(contract.States))
+	for _, state := range contract.States {
+		labelToID[state.Label] = state.ID
+	}
+	documented := make(map[string]string, len(rows))
+	for _, row := range rows {
+		id, ok := labelToID[row[1]]
+		require.True(t, ok, "section 2: unknown state label %q", row[1])
+		documented[id] = row[2]
+	}
+	for _, state := range contract.States {
+		assert.Equal(t, state.Worker, documented[state.ID],
+			"state %q: worker differs between the contract and section 2", state.ID)
+	}
+	assert.Len(t, documented, len(contract.States),
+		"section 2 has rows not present in the contract")
 }
 
 // TestSDLCContractMatchesStateMachineDoc verifies that section 3 of

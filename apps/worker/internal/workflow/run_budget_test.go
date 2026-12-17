@@ -42,12 +42,12 @@ func (s *RunWorkflowSuite) budgetExceededEvents() []audit.Event {
 const budgetTestContract = `{
 	"version": "1.0",
 	"states": [
-		{"id": "idea", "label": "Idea"},
-		{"id": "research", "label": "Research"},
-		{"id": "requirements", "label": "Requirements"},
-		{"id": "requirements_review", "label": "RequirementsReview"},
-		{"id": "design", "label": "Design"},
-		{"id": "architecture", "label": "Architecture"}
+		{"id": "idea", "label": "Idea", "worker": "agent"},
+		{"id": "research", "label": "Research", "worker": "agent"},
+		{"id": "requirements", "label": "Requirements", "worker": "agent"},
+		{"id": "requirements_review", "label": "RequirementsReview", "worker": "human"},
+		{"id": "design", "label": "Design", "worker": "agent"},
+		{"id": "architecture", "label": "Architecture", "worker": "agent"}
 	],
 	"transitions": [
 		{"id": "3.1", "from": "idea", "to": "research", "initiator": "run_workflow", "gate": null, "condition": "captured", "error": {"status": "stay_in_state", "audit": true, "escalation": "none"}},
@@ -357,7 +357,7 @@ func (s *RunWorkflowSuite) TestBudgetAbortInteraction_WithFeedbackDeadline() {
 	s.resetEnv()
 	s.contractJSON = []byte(`{
 		"version":"1.0",
-		"states":[{"id":"monitoring"},{"id":"research"}],
+		"states":[{"id":"monitoring","worker":"scheduled"},{"id":"research","worker":"agent"}],
 		"transitions":[
 			{"id":"3.14","from":"monitoring","to":"research","initiator":"scheduled","gate":null,"condition":"feedback task","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}
 		]
