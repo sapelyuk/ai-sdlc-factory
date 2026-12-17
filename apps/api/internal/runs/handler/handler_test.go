@@ -1234,15 +1234,51 @@ func TestKillRun_ExpiryNoPendingApprovalsIsNoOp(t *testing.T) {
 	}
 }
 
-// TestKillRun_RepeatedKillExpiresIdempotentlyOnTerminatingPath proves the 202
-// re-kill path re-runs expiry and the approval_expired audit is appended once.
+// terminatingWindowWorkflow is a stateful fake of a Temporal execution in the
+// terminating window: the first accepted CancelWorkflow marks the execution
+// cancelling while the run row stays outcome='running'; a second
+// CancelWorkflow asserts that the execution is already cancelling and accepts
+// again (idempotent cancel). Each accepted cancel appends "cancel" to order.
+type terminatingWindowWorkflow struct {
+	*fakeWorkflow
+	t          *testing.T
+	cancelling bool
+	order      *[]string
+}
+
+func (w *terminatingWindowWorkflow) CancelWorkflow(ctx context.Context, workflowID, runID string) error {
+	if w.fakeWorkflow.cancelCalls > 0 && !w.cancelling {
+		w.t.Errorf("CancelWorkflow call %d: execution is not cancelling",
+			w.fakeWorkflow.cancelCalls+1)
+		return errors.New("terminating-window fake: execution is not cancelling")
+	}
+	if err := w.fakeWorkflow.CancelWorkflow(ctx, workflowID, runID); err != nil {
+		return err
+	}
+	w.cancelling = true
+	if w.order != nil {
+		*w.order = append(*w.order, "cancel")
+	}
+	return nil
+}
+
+// TestKillRun_RepeatedKillExpiresIdempotentlyOnTerminatingPath proves the
+// terminating-window re-kill path against a stateful fake: the first cancel
+// marks the execution cancelling while the run row stays outcome='running';
+// the second cancel asserts the execution is already cancelling and accepts
+// again; both kills return 202; expiry runs after each cancel in
+// cancel → expire → cancel → expire order; the pending approval becomes
+// expired; and the approval_expired and run_killed audits are each appended
+// once.
 func TestKillRun_RepeatedKillExpiresIdempotentlyOnTerminatingPath(t *testing.T) {
 	detail := runningRun()
 	repo := &fakeRepo{detail: detail}
 	pendingID := uuid.New()
 	rows := []*fakeApprovalRow{{id: pendingID, runID: detail.ID, status: "pending"}}
-	expirer := &fakeApprovalExpirer{rows: rows}
-	h, _, auditStore := newHandlerWithAuditAndApprovals(t, repo, &fakeWorkflow{}, nil, nil, expirer)
+	var order []string
+	expirer := &fakeApprovalExpirer{rows: rows, onExpire: func() { order = append(order, "expire") }}
+	wf := &terminatingWindowWorkflow{fakeWorkflow: &fakeWorkflow{}, t: t, order: &order}
+	h, _, auditStore := newHandlerWithAuditAndApprovals(t, repo, wf.fakeWorkflow, &fakeProvider{client: wf}, nil, expirer)
 	router := newTestRouter(h)
 
 	target := "/api/v1/runs/" + detail.ID.String() + "/kill"
@@ -1251,6 +1287,19 @@ func TestKillRun_RepeatedKillExpiresIdempotentlyOnTerminatingPath(t *testing.T) 
 		if rec.Code != http.StatusAccepted {
 			t.Fatalf("kill %d status = %d, want 202: %s", i+1, rec.Code, rec.Body.String())
 		}
+		if detail.Outcome != string(domain.OutcomeRunning) {
+			t.Fatalf("outcome after kill %d = %q, want running (still terminating)",
+				i+1, detail.Outcome)
+		}
+	}
+	if wf.cancelCalls != 2 {
+		t.Errorf("CancelWorkflow calls = %d, want 2", wf.cancelCalls)
+	}
+	if !wf.cancelling {
+		t.Errorf("execution cancelling = false after two cancels, want true")
+	}
+	if want := []string{"cancel", "expire", "cancel", "expire"}; !reflect.DeepEqual(order, want) {
+		t.Errorf("call order = %v, want %v", order, want)
 	}
 	if expirer.calls != 2 {
 		t.Errorf("expirer calls = %d, want 2 (re-run on re-kill)", expirer.calls)
