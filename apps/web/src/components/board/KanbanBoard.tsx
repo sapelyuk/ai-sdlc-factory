@@ -67,6 +67,11 @@ export function KanbanBoard() {
   )
 
   function handleDragStart(event: DragStartEvent) {
+    const run = runs.find((item) => item.id === String(event.active.id))
+    if (!run || run.outcome !== 'running') {
+      setActiveRunId(null)
+      return
+    }
     transition.reset()
     setPendingTransition(null)
     setActiveRunId(String(event.active.id))
@@ -76,7 +81,13 @@ export function KanbanBoard() {
     setActiveRunId(null)
     const run = runs.find((item) => item.id === String(event.active.id))
     const target = event.over?.id
-    if (!run || typeof target !== 'string' || !isKnownStatus(target) || run.status === target) {
+    if (
+      !run ||
+      run.outcome !== 'running' ||
+      typeof target !== 'string' ||
+      !isKnownStatus(target) ||
+      run.status === target
+    ) {
       return
     }
     // The shared seam guard (`withTransitionGuard`) re-reads the run status and

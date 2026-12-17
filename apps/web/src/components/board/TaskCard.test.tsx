@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import { TaskCard } from '@/components/board/TaskCard'
 import type { Run } from '@/lib/tasks'
@@ -6,16 +6,20 @@ import type { Run } from '@/lib/tasks'
 const draggable = vi.hoisted(() => ({
   transform: null as { x: number; y: number } | null,
   isDragging: false,
+  options: undefined as { id: string; disabled?: boolean } | undefined,
 }))
 
 vi.mock('@dnd-kit/core', () => ({
-  useDraggable: () => ({
-    attributes: {},
-    listeners: {},
-    setNodeRef: () => undefined,
-    transform: draggable.transform,
-    isDragging: draggable.isDragging,
-  }),
+  useDraggable: (options: { id: string; disabled?: boolean }) => {
+    draggable.options = options
+    return {
+      attributes: {},
+      listeners: options.disabled ? undefined : {},
+      setNodeRef: () => undefined,
+      transform: draggable.transform,
+      isDragging: draggable.isDragging,
+    }
+  },
 }))
 
 const run: Run = {
@@ -27,6 +31,12 @@ const run: Run = {
   created_at: '2026-11-20T09:00:00Z',
   updated_at: '2026-11-24T10:00:00Z',
 }
+
+beforeEach(() => {
+  draggable.transform = null
+  draggable.isDragging = false
+  draggable.options = undefined
+})
 
 describe('TaskCard', () => {
   it('renders the run name, the state badge and updated_at', () => {
@@ -56,5 +66,26 @@ describe('TaskCard', () => {
 
     draggable.transform = null
     draggable.isDragging = false
+  })
+
+  it('shows no outcome badge and stays draggable while the run is running', () => {
+    render(<TaskCard run={run} />)
+
+    expect(screen.queryByTestId('outcome-run-0001')).not.toBeInTheDocument()
+    expect(screen.queryByText('Cancelled')).not.toBeInTheDocument()
+    expect(screen.queryByText('Failed')).not.toBeInTheDocument()
+    expect(screen.queryByText('Succeeded')).not.toBeInTheDocument()
+    expect(draggable.options?.disabled).toBe(false)
+  })
+
+  it.each([
+    ['cancelled', 'Cancelled'],
+    ['failed', 'Failed'],
+    ['succeeded', 'Succeeded'],
+  ] as const)('shows the %s outcome badge and disables dragging', (outcome, label) => {
+    render(<TaskCard run={{ ...run, outcome }} />)
+
+    expect(screen.getByTestId('outcome-run-0001')).toHaveTextContent(label)
+    expect(draggable.options?.disabled).toBe(true)
   })
 })

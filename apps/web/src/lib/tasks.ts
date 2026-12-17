@@ -82,6 +82,12 @@ export function withTransitionGuard(client: BoardClient): BoardClient {
       if (!isLegalTransition(run.status, to)) {
         throw new Error(`Illegal transition: ${run.status} -> ${to}`)
       }
+      // Terminal-outcome runs are rejected by the API with 409 "run already
+      // completed, cannot transition" (#191). Mirror that at the seam so the
+      // fixture behaves like the HTTP client.
+      if (run.outcome !== 'running') {
+        throw new Error('run already completed, cannot transition')
+      }
       return client.recordTransition(token, runId, to)
     },
   }
