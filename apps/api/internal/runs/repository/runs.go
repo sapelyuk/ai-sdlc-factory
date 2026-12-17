@@ -1,6 +1,6 @@
 // Package repository provides read-only persistence for the runs/transitions
-// REST API (ADR-028). The API never writes runs, stage_runs, task_runs or
-// approvals: RunWorkflow owns the run lifecycle (ADR-027 point 1).
+// REST API (ADR-028). The API never writes runs, stage_runs or task_runs:
+// RunWorkflow owns the run lifecycle (ADR-027 point 1).
 package repository
 
 import (

@@ -643,8 +643,10 @@ The platform has no REST endpoint for listing runs or recording state transition
    appended after the expiry transaction commits (approvals-repository
    precedent) and is not fail-closed: its failure is logged and does not undo
    the accepted kill.
-   Known limitations (tracked as follow-ups): `stage_runs` / `task_runs` rows
-   stay `running`; the kill path now expires pending approvals, but non-kill
+   Known limitations (tracked in #212): `stage_runs` rows are created
+   `pending` and never transitioned in current production, and `task_runs` rows
+   are not created by production code; this holds until the stage/task status
+   writers are wired. The kill path expires pending approvals, but non-kill
    terminal paths (error, panic, budget abort) leave them pending; cancellation
    is cooperative (a pending cancel is delivered only when the worker is up —
    the run cannot progress without the worker anyway).

@@ -904,10 +904,12 @@ paths:
       operationId: killRun
       summary: Force-stop a running Run (R3 kill switch)
       description: |
-        Terminates a running Run (all stages and tasks) by sending
-        `CancelWorkflow` to the Temporal `RunWorkflow`. The workflow
-        cancellation handler writes `runs.outcome = 'cancelled'`; the workflow
-        remains the single writer of the run row (ADR-027 §1, §3, ADR-028 §5).
+        Terminates a running Run by sending `CancelWorkflow` to the Temporal
+        `RunWorkflow`. The workflow cancellation handler writes
+        `runs.outcome = 'cancelled'`; the workflow remains the single writer of
+        the run row (ADR-027 §1, §3, ADR-028 §5). The kill also expires the
+        run's pending approvals (ADR-028 §5). It does not update `stage_runs` or
+        `task_runs` rows until their lifecycle is wired (tracked in #212).
         Requires owner or admin role.
         ADR-013 (R3 — always human approve for destructive).
 
