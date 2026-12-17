@@ -7,6 +7,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -50,6 +51,7 @@ type fakeTx struct {
 	lastQuerySQL  string
 	lastQueryArgs []any
 	setConfigArg  string
+	calls         []string
 }
 
 func (f *fakeTx) Begin(context.Context) (pgx.Tx, error) { return f, nil }
@@ -66,6 +68,7 @@ func (f *fakeTx) Prepare(context.Context, string, string) (*pgconn.StatementDesc
 func (f *fakeTx) Conn() *pgx.Conn { return nil }
 func (f *fakeTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	if strings.Contains(sql, "set_config") {
+		f.calls = append(f.calls, "set_config")
 		if f.setConfigErr != nil {
 			return pgconn.CommandTag{}, f.setConfigErr
 		}
@@ -76,6 +79,7 @@ func (f *fakeTx) Exec(_ context.Context, sql string, args ...any) (pgconn.Comman
 		}
 		return pgconn.NewCommandTag("SELECT 1"), nil
 	}
+	f.calls = append(f.calls, "exec")
 	if f.execErr != nil {
 		return pgconn.CommandTag{}, f.execErr
 	}
@@ -86,6 +90,7 @@ func (f *fakeTx) Exec(_ context.Context, sql string, args ...any) (pgconn.Comman
 	return pgconn.NewCommandTag(tag), nil
 }
 func (f *fakeTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	f.calls = append(f.calls, "query")
 	f.lastQuerySQL = sql
 	f.lastQueryArgs = args
 	if f.queryErr != nil {
@@ -97,6 +102,7 @@ func (f *fakeTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, er
 	return f.rows, nil
 }
 func (f *fakeTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
+	f.calls = append(f.calls, "queryRow")
 	if f.queryRowFn != nil {
 		return f.queryRowFn(sql, args...)
 	}
@@ -790,9 +796,12 @@ func TestExpirePendingByRun_ReturnsExpiredRows(t *testing.T) {
 	}
 }
 
-// TestExpirePendingByRun_RLSTenantScope verifies expiry uses the tenant-scoped
-// transaction: no workspace context fails before Begin, and a valid context
-// sets app.current_workspace_id before the UPDATE.
+// TestExpirePendingByRun_RLSTenantScope verifies expiry runs inside the
+// tenant-scoped transaction: without a workspace context it fails with
+// ErrMissingTenantContext before Begin, and with a valid context the
+// transaction sets app.current_workspace_id (set_config) with the workspace id
+// before issuing the expiry UPDATE query, i.e. the recorded call order is
+// exactly [set_config, query].
 func TestExpirePendingByRun_RLSTenantScope(t *testing.T) {
 	runID := uuid.New()
 	repo := NewPostgresApprovalRepository(nil, &fakeAuditor{})
@@ -808,6 +817,9 @@ func TestExpirePendingByRun_RLSTenantScope(t *testing.T) {
 	}
 	if tx.setConfigArg != ws.String() {
 		t.Errorf("set_config workspace = %q, want %s", tx.setConfigArg, ws)
+	}
+	if want := []string{"set_config", "query"}; !slices.Equal(tx.calls, want) {
+		t.Errorf("transaction call order = %v, want %v (set_config must precede the expiry UPDATE query)", tx.calls, want)
 	}
 }
 
