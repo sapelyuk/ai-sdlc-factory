@@ -333,8 +333,13 @@ describe('KanbanBoard', () => {
       expect(within(inDevColumn).getByText(terminalRun.name)).toBeInTheDocument()
 
       dragStart(terminalRun.id)
-      // The terminal card never becomes an active drag: no column is disabled.
-      expect(screen.getByTestId('column-code_review')).toHaveAttribute('aria-disabled', 'false')
+      // The terminal card never becomes an active drag: every column stays
+      // enabled, including qa and idea which a running in_dev drag would disable.
+      const columns = screen.getAllByTestId(/^column-/)
+      expect(columns).toHaveLength(15)
+      for (const column of columns) {
+        expect(column).toHaveAttribute('aria-disabled', 'false')
+      }
 
       drop(terminalRun.id, 'code_review')
 
