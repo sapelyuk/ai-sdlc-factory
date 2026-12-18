@@ -549,9 +549,20 @@ func ensureStageRun(
 // stage transition (pending → running at state start, running → terminal on an
 // accepted transition). The call is a workflow activity with deterministic
 // inputs, so its result is recorded in the history and replay reproduces the
-// same call. A guard miss (Applied == false) is logged and never fails the
-// workflow: the row already moved on (a re-entered state after a gate
-// rejection, or a concurrent writer won) and the store guard is the authority.
+// same call.
+//
+// The contract has three outcomes:
+//   - Applied == false happens ONLY when the stored status already equals the
+//     requested To (idempotent replay, e.g. the gate-rejection continuation
+//     re-requesting pending → running on a row that is already running). This
+//     is logged at info and never fails the workflow: the store guard is the
+//     authority for this case.
+//   - Any other mismatch (current != To) is a StatusConflict error from the
+//     store (non-retryable, mapped by the activity to "StatusConflict"). It is
+//     an invariant violation and the error is propagated so the workflow fails.
+//   - A missing row is ErrNotFound (non-retryable). It is impossible in the
+//     flow because ensureStageRun precedes every write; the error is
+//     propagated.
 func updateStageRunStatus(
 	ctx workflow.Context,
 	workspaceID, stageRunID uuid.UUID,
@@ -579,10 +590,15 @@ func updateStageRunStatus(
 
 // stageTerminalStatus derives the terminal stage_runs.status of an accepted
 // transition from the state's worker classification and the gate outcome.
-// Agent states close approved; human gates close approved or rejected per the
-// gate outcome. The contract defines no skipped transition, so this writer
-// never emits StageStatusSkipped (derived from sdlc_transitions.json, not
-// invented).
+// Non-human workers (agent, external, scheduled) close approved; a human gate
+// closes approved or rejected per the gate outcome.
+//
+// The rejected branch is defensive: today the terminal write is reached only
+// with gatePassed == true (a gate rejection continues with stay_in_state), so
+// the rejected mapping is kept for the #212 Part 4 cleanup matrix where
+// gate-outcome terminalization may land. The contract defines no skipped
+// transition, so this writer never emits StageStatusSkipped (derived from
+// sdlc_transitions.json, not invented).
 func stageTerminalStatus(contract *statemachine.Contract, state string, gatePassed bool) runs.StageStatus {
 	if contract.Worker(state) == statemachine.WorkerHuman && !gatePassed {
 		return runs.StageStatusRejected

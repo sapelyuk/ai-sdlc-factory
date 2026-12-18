@@ -91,13 +91,11 @@ type RunWorkflowSuite struct {
 	// (pending/running/terminal per stage id), records every update call and
 	// whether the target stage row already existed when the update ran.
 	stageStatusCalls         []workeract.UpdateStageRunStatusInput
+	stageStatusApplied       []bool
 	stageStatuses            map[string]string
 	stageRunIDSet            map[string]bool
 	stageStatusCreatedBefore []bool
-	// stageStatusGuardMiss forces Applied == false for every stage update so
-	// the guard-miss logging path is exercised.
-	stageStatusGuardMiss bool
-	outcomeCalls         []workeract.UpdateRunOutcomeInput
+	outcomeCalls             []workeract.UpdateRunOutcomeInput
 	// Outcome write control (#190): outcomeApplied models the store guard
 	// (false = the run is already closed, Applied == false), outcomeStored is
 	// the terminal outcome the guard reports back, and the failure knob
@@ -263,10 +261,10 @@ func (s *RunWorkflowSuite) resetEnv() {
 	s.stageRunCalls = nil
 	s.stageRunIDs = map[string]string{}
 	s.stageStatusCalls = nil
+	s.stageStatusApplied = nil
 	s.stageStatuses = map[string]string{}
 	s.stageRunIDSet = map[string]bool{}
 	s.stageStatusCreatedBefore = nil
-	s.stageStatusGuardMiss = false
 	s.outcomeCalls = nil
 	s.outcomeApplied = true
 	s.outcomeStored = ""
@@ -372,17 +370,41 @@ func (s *RunWorkflowSuite) registerActivities() {
 		s.stageStatusCalls = append(s.stageStatusCalls, in)
 		id := in.StageRunID.String()
 		s.stageStatusCreatedBefore = append(s.stageStatusCreatedBefore, s.stageRunIDSet[id])
-		current := s.stageStatuses[id]
-		if s.stageStatusGuardMiss || current != in.From {
-			// The guarded WHERE matched no row: report the stored status and
-			// leave it unchanged (first writer wins).
-			return workeract.UpdateStageRunStatusOutput{
-				StageRunID: id,
-				Status:     current,
-				Applied:    false,
-			}, nil
+		current, ok := s.stageStatuses[id]
+		if !ok {
+			// Row missing: the store returns ErrNotFound and the activity mapper
+			// turns it into a non-retryable NotFound application error.
+			err := runs.ErrNotFound
+			return workeract.UpdateStageRunStatusOutput{},
+				temporal.NewNonRetryableApplicationError(err.Error(), "NotFound", err)
+		}
+		if current != in.From {
+			if current == in.To {
+				// Idempotent replay: the stored status already equals the
+				// requested To, so the store reports Applied == false and leaves
+				// the row unchanged.
+				s.stageStatusApplied = append(s.stageStatusApplied, false)
+				return workeract.UpdateStageRunStatusOutput{
+					StageRunID: id,
+					Status:     current,
+					Applied:    false,
+				}, nil
+			}
+			// Any other mismatch is an invariant violation: the store returns
+			// *ConflictError and the activity mapper turns it into a
+			// non-retryable StatusConflict application error.
+			conflict := &runs.ConflictError{
+				Resource: "stage_run",
+				ID:       in.StageRunID,
+				From:     in.From,
+				To:       in.To,
+				Current:  current,
+			}
+			return workeract.UpdateStageRunStatusOutput{},
+				temporal.NewNonRetryableApplicationError(conflict.Error(), "StatusConflict", conflict)
 		}
 		s.stageStatuses[id] = in.To
+		s.stageStatusApplied = append(s.stageStatusApplied, true)
 		return workeract.UpdateStageRunStatusOutput{
 			StageRunID: id,
 			Status:     in.To,
@@ -2001,8 +2023,10 @@ func (s *RunWorkflowSuite) TestStageLifecycle_RunningAndApprovedOnAcceptedTransi
 }
 
 // TestStageLifecycle_RepeatedCycleNewRowOldStaysTerminal pins the feedback
-// loop case: the re-entered state gets a NEW stage row (cycle suffix in the
-// key), the old row stays terminal approved, and it is never written again.
+// loop case: monitoring is actually re-entered in a later cycle, gets a NEW
+// stage row (cycle suffix in the key), each monitoring row gets exactly one
+// running and one terminal write, and the first row stays terminal approved
+// and is never written again.
 func (s *RunWorkflowSuite) TestStageLifecycle_RepeatedCycleNewRowOldStaysTerminal() {
 	s.contractJSON = []byte(`{
 		"version":"1.0",
@@ -2014,6 +2038,8 @@ func (s *RunWorkflowSuite) TestStageLifecycle_RepeatedCycleNewRowOldStaysTermina
 	}`)
 	s.createRunOut.Status = "monitoring"
 
+	// Three triggers: monitoring → research → monitoring → research, so
+	// monitoring is re-entered once in a new cycle.
 	s.env.RegisterDelayedCallback(func() {
 		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{
 			To: "research", Actor: "scheduler",
@@ -2024,23 +2050,37 @@ func (s *RunWorkflowSuite) TestStageLifecycle_RepeatedCycleNewRowOldStaysTermina
 			To: "monitoring", Actor: "scheduler",
 		})
 	}, 2*time.Millisecond)
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{
+			To: "research", Actor: "scheduler",
+		})
+	}, 3*time.Millisecond)
 
 	result, err := s.runWorkflow(RunInput{
 		WorkspaceID:       uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
 		IdempotencyKey:    "stage-lifecycle-cycle-1",
 		Name:              "stage lifecycle repeated cycle",
-		MaxFeedbackCycles: 2,
+		MaxFeedbackCycles: 3,
 	})
 	s.NoError(err)
 	s.Require().NotNil(result)
-	s.Equal("monitoring", result.Status)
+	s.Equal("research", result.Status)
 
-	s.Require().Len(s.stageRunCalls, 2)
-	s.NotEqual(s.stageRunCalls[0].IdempotencyKey, s.stageRunCalls[1].IdempotencyKey,
-		"re-entered state must get a fresh cycle key")
-	oldID := s.stageRunIDs[s.stageRunCalls[0].IdempotencyKey]
-	newID := s.stageRunIDs[s.stageRunCalls[1].IdempotencyKey]
-	s.NotEqual(oldID, newID, "repeated cycle must create a NEW stage row")
+	// monitoring:2, research:3, monitoring:4 (the cycle counter increments
+	// before every scheduled transition).
+	s.Require().Len(s.stageRunCalls, 3)
+	var monitoringCalls []workeract.CreateStageRunInput
+	for _, c := range s.stageRunCalls {
+		if strings.Contains(c.IdempotencyKey, ":monitoring:") {
+			monitoringCalls = append(monitoringCalls, c)
+		}
+	}
+	s.Require().Len(monitoringCalls, 2, "monitoring must be re-entered in a new cycle")
+	s.NotEqual(monitoringCalls[0].IdempotencyKey, monitoringCalls[1].IdempotencyKey,
+		"the re-entered state must get a fresh cycle key")
+	oldID := s.stageRunIDs[monitoringCalls[0].IdempotencyKey]
+	newID := s.stageRunIDs[monitoringCalls[1].IdempotencyKey]
+	s.NotEqual(oldID, newID, "the repeated cycle must create a NEW monitoring stage row")
 
 	updatesByID := map[string][]workeract.UpdateStageRunStatusInput{}
 	for _, in := range s.stageStatusCalls {
@@ -2048,37 +2088,115 @@ func (s *RunWorkflowSuite) TestStageLifecycle_RepeatedCycleNewRowOldStaysTermina
 	}
 	for _, id := range []string{oldID, newID} {
 		calls := updatesByID[id]
-		s.Require().Len(calls, 2, "each stage row gets one running and one terminal write")
+		s.Require().Len(calls, 2, "each monitoring stage row gets one running and one terminal write")
 		s.Equal(string(runs.StageStatusPending), calls[0].From)
 		s.Equal(string(runs.StageStatusRunning), calls[0].To)
 		s.Equal(string(runs.StageStatusRunning), calls[1].From)
 		s.Equal(string(runs.StageStatusApproved), calls[1].To)
+	}
+
+	// The first monitoring row closes approved and is never written again.
+	firstTerminalIdx := -1
+	for i, in := range s.stageStatusCalls {
+		if in.StageRunID.String() == oldID &&
+			in.From == string(runs.StageStatusRunning) &&
+			in.To == string(runs.StageStatusApproved) {
+			firstTerminalIdx = i
+		}
+	}
+	s.Require().NotEqual(-1, firstTerminalIdx, "the first monitoring row must close approved")
+	for i := firstTerminalIdx + 1; i < len(s.stageStatusCalls); i++ {
+		s.NotEqual(oldID, s.stageStatusCalls[i].StageRunID.String(),
+			"the first monitoring row must never be written again after it closes")
 	}
 	s.Equal(string(runs.StageStatusApproved), s.stageStatuses[oldID],
 		"the old cycle stage row must stay terminal")
 	s.Equal(string(runs.StageStatusApproved), s.stageStatuses[newID])
 }
 
-// TestStageLifecycle_GuardMissLoggedNotFailed pins the guard-miss contract: a
-// stage update whose WHERE matches no row (Applied == false) is logged at info
-// and never fails or retries the workflow.
-func (s *RunWorkflowSuite) TestStageLifecycle_GuardMissLoggedNotFailed() {
-	s.stageStatusGuardMiss = true
-	key := "stage-lifecycle-guard-miss-1"
+// TestStageLifecycle_GateRejectionIdempotentReplay pins the natural
+// gate-rejection continuation: the human gate rejects once (stay_in_state), the
+// loop re-enters requirements_review in the same cycle and re-issues
+// pending → running on the SAME row that is already running. The store guard
+// reports Applied == false (stored status equals the requested To), the
+// workflow logs it at info and does not fail, and the accepted second gate pass
+// closes the row approved.
+func (s *RunWorkflowSuite) TestStageLifecycle_GateRejectionIdempotentReplay() {
+	workspace := uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001")
+	key := "stage-lifecycle-gate-reject-replay-1"
+	gateCalls := 0
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.GateCheckInput) (workeract.GateCheckOutput, error) {
+		if in.GateName == "requirements_approved" {
+			gateCalls++
+			if gateCalls == 1 {
+				return workeract.GateCheckOutput{
+					Approved: false,
+					GateType: string(gates.GateTypeAuto),
+					Reason:   "needs rework",
+				}, nil
+			}
+		}
+		return workeract.GateCheckOutput{Approved: true, GateType: string(gates.GateTypeAuto)}, nil
+	}, activity.RegisterOptions{Name: GateCheckActivityName})
 
 	result, err := s.runWorkflow(RunInput{
-		WorkspaceID:    uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		WorkspaceID:    workspace,
 		IdempotencyKey: key,
-		Name:           "stage lifecycle guard miss",
+		Name:           "stage lifecycle gate rejection idempotent replay",
 	})
-	s.NoError(err, "a guard miss must never fail the workflow")
+	s.NoError(err, "an idempotent replay (Applied == false, stored == To) must never fail the workflow")
 	s.Require().NotNil(result)
 	s.Equal("design", result.Status)
 	s.True(s.logs.has("info", "stage run status not applied"),
-		"a guard miss must be logged at info")
-	// One call per transition point (4 running + 4 terminal): no retries.
-	s.Len(s.stageStatusCalls, 8)
+		"the idempotent replay must be logged at info")
 	s.expectTerminalOutcome(key, runs.OutcomeSucceeded)
+
+	runID := runs.RunID(workspace, key)
+	reviewID := s.stageRunIDs[fmt.Sprintf("%s:%s:%d", runID, "requirements_review", 1)]
+	s.Require().NotEmpty(reviewID, "requirements_review stage row must be created")
+
+	// Exact call sequence: running + terminal for idea, research and
+	// requirements (6 calls), then THREE writes for requirements_review:
+	// pending → running (applied), the re-issued pending → running (idempotent
+	// replay, Applied == false), running → approved (applied).
+	s.Require().Len(s.stageStatusCalls, 9)
+	s.Require().Len(s.stageStatusApplied, 9)
+
+	for i, state := range []string{"idea", "research", "requirements"} {
+		stageID := s.stageRunIDs[fmt.Sprintf("%s:%s:%d", runID, state, 1)]
+		running := s.stageStatusCalls[2*i]
+		s.Equal(stageID, running.StageRunID.String())
+		s.Equal(string(runs.StageStatusPending), running.From)
+		s.Equal(string(runs.StageStatusRunning), running.To)
+		s.True(s.stageStatusApplied[2*i])
+		terminal := s.stageStatusCalls[2*i+1]
+		s.Equal(stageID, terminal.StageRunID.String())
+		s.Equal(string(runs.StageStatusRunning), terminal.From)
+		s.Equal(string(runs.StageStatusApproved), terminal.To)
+		s.True(s.stageStatusApplied[2*i+1])
+	}
+
+	firstRunning := s.stageStatusCalls[6]
+	s.Equal(reviewID, firstRunning.StageRunID.String())
+	s.Equal(string(runs.StageStatusPending), firstRunning.From)
+	s.Equal(string(runs.StageStatusRunning), firstRunning.To)
+	s.True(s.stageStatusApplied[6])
+
+	replay := s.stageStatusCalls[7]
+	s.Equal(reviewID, replay.StageRunID.String(),
+		"the re-issued write must target the same row")
+	s.Equal(string(runs.StageStatusPending), replay.From)
+	s.Equal(string(runs.StageStatusRunning), replay.To)
+	s.False(s.stageStatusApplied[7],
+		"the re-issued pending → running on the running row must report Applied == false")
+
+	closing := s.stageStatusCalls[8]
+	s.Equal(reviewID, closing.StageRunID.String())
+	s.Equal(string(runs.StageStatusRunning), closing.From)
+	s.Equal(string(runs.StageStatusApproved), closing.To,
+		"the accepted gate pass must close the same row approved")
+	s.True(s.stageStatusApplied[8])
+	s.Equal(string(runs.StageStatusApproved), s.stageStatuses[reviewID])
 }
 
 // TestStageLifecycle_ReplayDeterminism pins that the stage lifecycle writes
