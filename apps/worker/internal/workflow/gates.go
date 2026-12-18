@@ -14,7 +14,9 @@ import (
 	"go.temporal.io/sdk/workflow"
 
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/activity"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/audit"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/gates"
+	sdkaudit "github.com/sapelyuk/ai-sdlc-factory/packages/sdk-go/audit"
 )
 
 // WaitGateInput carries the parameters for a gate wait.
@@ -264,7 +266,16 @@ func WaitGate(ctx workflow.Context, in WaitGateInput) (GateOutcome, error) {
 
 		// Deadline expired.
 		if firedDeadline {
-			_, _ = expireApproval(ctx, in.WorkspaceID, created.ApprovalID)
+			expired, expireErr := expireApproval(ctx, in.WorkspaceID, created.ApprovalID)
+			if expireErr != nil {
+				workflow.GetLogger(ctx).Warn(
+					"approval expiry was not applied",
+					"approval_id", created.ApprovalID,
+					"error", expireErr,
+				)
+			} else if expired.Expired {
+				recordApprovalExpiredAudit(ctx, in.WorkspaceID, expired)
+			}
 			return GateOutcome{Timeout: true, Reason: "approval deadline exceeded", ApprovalID: created.ApprovalID}, nil
 		}
 
@@ -335,6 +346,31 @@ func expireApproval(ctx workflow.Context, workspaceID uuid.UUID, approvalID stri
 		ApprovalID:  approvalID,
 	}).Get(ctx, &out)
 	return out, err
+}
+
+// recordApprovalExpiredAudit appends the worker-side approval_expired event
+// for the row transitioned by the deadline timer. It follows the recordAudit
+// precedent: the audit append is logged and swallowed, and the fixed
+// idempotency key makes activity retries safe because the audit store dedupes
+// on (workspace_id, idempotency_key).
+func recordApprovalExpiredAudit(ctx workflow.Context, workspaceID uuid.UUID, expired gates.ExpiredApproval) {
+	recordAudit(ctx, audit.Event{
+		WorkspaceID:    workspaceID,
+		ActorID:        sdkaudit.SystemActor("worker"),
+		Action:         sdkaudit.ActionApprovalExpired,
+		IdempotencyKey: sdkaudit.ActionApprovalExpired + ":" + expired.ApprovalID,
+		ResourceID:     expired.ApprovalID,
+		Details: map[string]any{
+			"approval_id":     expired.ApprovalID,
+			"run_id":          expired.RunID,
+			"workflow_id":     expired.WorkflowID,
+			"gate_name":       expired.GateName,
+			"requested_by":    expired.RequestedBy,
+			"risk_level":      expired.RiskLevel,
+			"previous_status": "pending",
+			"trigger":         "deadline",
+		},
+	})
 }
 
 func decideApproval(ctx workflow.Context, workspaceID uuid.UUID, approvalID string, approved bool, decidedBy string, comment string) error {

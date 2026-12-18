@@ -677,6 +677,35 @@ The platform has no REST endpoint for listing runs or recording state transition
    appended after the expiry transaction commits (approvals-repository
    precedent) and is not fail-closed: its failure is logged and does not undo
    the accepted kill.
+   Deadline expiry (worker): when the workflow's human_approval deadline timer
+   fires, `WaitGate` calls `ApprovalExpire`; the store write is a single
+   `UPDATE approvals SET status = 'expired' WHERE id = $1 AND status = 'pending'
+   RETURNING ...` that returns `expired` plus the row snapshot (the predicate
+   is unchanged, so the transition is authoritative and race-free). The
+   activity returns `{expired, snapshot}` to the workflow, and only when
+   `expired = true` does the worker append one `approval_expired` audit event
+   through the existing `AuditRecord` activity (`recordAudit` precedent):
+   actor `system:worker`, idempotency key `approval_expired:<approval_id>`,
+   `resource_id = approval_id`, details `approval_id`, `run_id` (`""` when
+   NULL, as for ChainWorkflow-raised approvals), `workflow_id`, `gate_name`,
+   `requested_by`, `risk_level` (copied verbatim from the row; `""` for
+   RunWorkflow-raised approvals — never fabricated as `"R3"`),
+   `previous_status: "pending"`, `trigger: "deadline"`; there are no
+   `kill_idempotency_key` or `killed_by` fields. Audit failure semantics
+   follow `recordAudit`: the append is logged and swallowed after retries and
+   does not change the timeout outcome; the fixed idempotency key makes
+   retries safe because the audit store dedupes on
+   `(workspace_id, idempotency_key)`. Zero events are emitted when
+   `expired = false` (the API kill or a decision won the race, or the row was
+   already expired/decided), and when the expiry activity errors: a missing
+   row surfaces as `ErrNotFound`, which reaches the warning branch and emits
+   no event. The poll path that discovers an already-expired row
+   (`workflow/gates.go`) does not call `Expire` and emits no event, and
+   neither do `GateOutcome` timeouts without a fired deadline. Race
+   semantics: the single conditional UPDATE decides which transition of
+   `pending` wins — if the API kill or a decision got there first, the worker
+   expiry is a no-op with `expired = false` and only the winning path's audit
+   event exists.
    Known limitations (tracked in #212): `stage_runs` rows are created
    `pending` and never transitioned in current production, and `task_runs` rows
    are not created by production code; this holds until the stage/task status
@@ -709,6 +738,7 @@ The platform has no REST endpoint for listing runs or recording state transition
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.21 | 18.12.2026 | ADR-028 §5: extended `approval_expired` coverage to the worker deadline path — `ApprovalExpire` returns `{expired, snapshot}` from the conditional UPDATE ... RETURNING, `WaitGate` emits the audit via `AuditRecord` only on a transitioned row (actor `system:worker`, key `approval_expired:<approval_id>`, trigger `deadline`, verbatim `run_id`/`risk_level` including `""`), documented race/no-event semantics and replay dedupe (issue #211). |
 | 1.20 | 18.12.2026 | ADR-027 §6: amended the `specs_snapshot` field set to the resolvable set (`team_version`, `process_version`, `role_versions[]`), deferred `model_profiles[]`, `knowledge_snapshot_id` and `slp_version`/`slpr_version`/`am_version` with reasons, documented `runs.slp_version` as an unused column, corrected replay semantics to `409 Conflict` and snapshot equality to canonical/semantic JSON equality (issue #185). |
 | 1.19 | 18.12.2026 | ADR-028 §4: API channel policy — the API rejects transitions whose initiator is `scheduled` with 409 before signalling (contract initiator data + one API predicate, worker unchanged); documents the accepted consequence (no production producer of monitoring → research) and the buffered-signal limitation for non-scheduled initiators (issue #184). |
 | 1.18 | 16.12.2026 | ADR-028 §5: kill switch expires pending approvals of the killed run after a successful `CancelWorkflow` (pending-only, idempotent, `approval_expired` audit) and documents non-kill terminal paths as the remaining limitation (issue #188). |
