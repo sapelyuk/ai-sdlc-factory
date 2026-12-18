@@ -18,7 +18,7 @@ import (
 )
 
 // TestPostgresStoreRunLifecycle exercises the store against a real PostgreSQL
-// container (migration 0002 + 0019). It pins the guarded-update contract:
+// container (migrations 0002 + 0019 + 0020). It pins the guarded-update contract:
 // a foreign from-status is a conflict and changes nothing, while a replay of
 // the same transition is idempotent. Skipped when Docker is unavailable.
 func TestPostgresStoreRunLifecycle(t *testing.T) {
@@ -212,6 +212,36 @@ func TestPostgresStoreRunLifecycle(t *testing.T) {
 	})
 	assert.ErrorIs(t, err, ErrConflict)
 
+	// ── 0020: cancelled and failed are terminal ───────────────
+	stageCancelled, err := store.UpdateStageRunStatus(ctx, UpdateStageRunStatusParams{
+		WorkspaceID: ws, StageRunID: stage2.StageRun.ID,
+		From: StageStatusPending, To: StageStatusCancelled,
+	})
+	require.NoError(t, err)
+	require.True(t, stageCancelled.Applied)
+	assert.Equal(t, StageStatusCancelled, stageCancelled.StageRun.Status)
+	require.NotNil(t, stageCancelled.StageRun.CompletedAt)
+
+	stage3, err := store.CreateStageRun(ctx, CreateStageRunParams{
+		WorkspaceID: ws, RunID: first.Run.ID, IdempotencyKey: "research:3",
+		Name: "Research", StageOrder: 1,
+	})
+	require.NoError(t, err)
+	require.True(t, stage3.Created)
+	_, err = store.UpdateStageRunStatus(ctx, UpdateStageRunStatusParams{
+		WorkspaceID: ws, StageRunID: stage3.StageRun.ID,
+		From: StageStatusPending, To: StageStatusRunning,
+	})
+	require.NoError(t, err)
+	stageFailed, err := store.UpdateStageRunStatus(ctx, UpdateStageRunStatusParams{
+		WorkspaceID: ws, StageRunID: stage3.StageRun.ID,
+		From: StageStatusRunning, To: StageStatusFailed,
+	})
+	require.NoError(t, err)
+	require.True(t, stageFailed.Applied)
+	assert.Equal(t, StageStatusFailed, stageFailed.StageRun.Status)
+	require.NotNil(t, stageFailed.StageRun.CompletedAt)
+
 	// ── Task runs ─────────────────────────────────────────────
 	agentID := seedAgent(t, ctx, pool, ws)
 	taskID := seedTaskRun(t, ctx, pool, ws, stage1.StageRun.ID, agentID)
@@ -394,7 +424,7 @@ func seedTaskRun(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ws, stag
 }
 
 // startRunsPostgres starts a PostgreSQL container, applies migrations 0001,
-// 0002 and 0019, and returns the connection pool.
+// 0002, 0019 and 0020, and returns the connection pool.
 //
 // Docker availability is the only permitted skip reason, and never on CI: a
 // container that cannot start in CI fails the build instead of silently
@@ -431,6 +461,7 @@ func startRunsPostgres(t *testing.T, dbName string) *pgxpool.Pool {
 		"0001_init_squads_and_agents.up.sql",
 		"0002_init_tasks_and_sdlc.up.sql",
 		"0019_runs_outcome_and_specs_snapshot.up.sql",
+		"0020_stage_runs_cancelled_failed.up.sql",
 	} {
 		contents, err := os.ReadFile(filepath.Join(repoRoot(t), "migrations", "postgres", name))
 		require.NoError(t, err, "read migration %s", name)

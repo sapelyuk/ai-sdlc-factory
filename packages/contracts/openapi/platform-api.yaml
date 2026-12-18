@@ -2420,7 +2420,7 @@ components:
           minimum: 0
         status:
           type: string
-          enum: [pending, running, approved, rejected, skipped]
+          enum: [pending, running, approved, rejected, skipped, cancelled, failed]
         started_at:
           type: string
           format: date-time

@@ -244,6 +244,40 @@ func TestMigrateUp(t *testing.T) {
 		 SELECT id, 'outcome-invalid', 'done' FROM workspaces WHERE name = 'migration-0019'`)
 	require.Error(t, err, "an unknown outcome must be rejected")
 
+	// ── Verify the extended stage_runs.status CHECK (0020) ────
+	var stageStatusCheck string
+	err = db.QueryRowContext(ctx, `
+		SELECT pg_get_constraintdef(c.oid)
+		FROM pg_constraint c
+		JOIN pg_class t ON t.oid = c.conrelid
+		WHERE t.relname = 'stage_runs' AND c.conname = 'stage_runs_status_check'`).Scan(&stageStatusCheck)
+	require.NoError(t, err, "stage_runs_status_check must exist")
+	for _, value := range []string{"pending", "running", "approved", "rejected", "skipped", "cancelled", "failed"} {
+		assert.Contains(t, stageStatusCheck, value, "stage_runs_status_check must accept %q", value)
+	}
+
+	_, err = db.ExecContext(ctx,
+		"INSERT INTO workspaces (name, owner_id) VALUES ('migration-0020', 'human:test')")
+	require.NoError(t, err)
+	var stageMigrationRunID string
+	err = db.QueryRowContext(ctx, `
+		INSERT INTO runs (workspace_id, name)
+		SELECT id, 'stage-status-run' FROM workspaces WHERE name = 'migration-0020'
+		RETURNING id`).Scan(&stageMigrationRunID)
+	require.NoError(t, err)
+	for _, status := range []string{"pending", "running", "approved", "rejected", "skipped", "cancelled", "failed"} {
+		_, err = db.ExecContext(ctx, `
+			INSERT INTO stage_runs (run_id, workspace_id, name, status)
+			SELECT $1, id, 'stage-' || $2::text, $2::text FROM workspaces WHERE name = 'migration-0020'`,
+			stageMigrationRunID, status)
+		require.NoError(t, err, "stage status %q must be accepted", status)
+	}
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO stage_runs (run_id, workspace_id, name, status)
+		SELECT $1, id, 'stage-invalid', 'done' FROM workspaces WHERE name = 'migration-0020'`,
+		stageMigrationRunID)
+	require.Error(t, err, "an unknown stage status must be rejected")
+
 	// ── Verify HNSW index exists ──────────────────────────────
 	var idxname string
 	err = db.QueryRowContext(ctx,
@@ -368,8 +402,8 @@ func TestMigrationNumbering(t *testing.T) {
 	entries, err := os.ReadDir(migrationsDir)
 	require.NoError(t, err)
 
-	expectedUp := 19
-	expectedDown := 19
+	expectedUp := 20
+	expectedDown := 20
 
 	var upCount, downCount int
 	for _, e := range entries {

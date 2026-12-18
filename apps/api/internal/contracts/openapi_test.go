@@ -284,6 +284,52 @@ func TestPlatformAPIRunDetailSpecsSnapshotSchema(t *testing.T) {
 	}
 }
 
+// TestPlatformAPIStageRunStatusEnum pins the StageRun.status enum to the
+// stage_runs.status CHECK values from migrations 0002 and 0020 (issue #212).
+func TestPlatformAPIStageRunStatusEnum(t *testing.T) {
+	_, sourceFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("could not locate OpenAPI contract test source")
+	}
+	repositoryRoot := filepath.Join(filepath.Dir(sourceFile), "..", "..", "..", "..")
+	specPath := filepath.Join(repositoryRoot, "packages", "contracts", "openapi", "platform-api.yaml")
+	specData, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatalf("read Platform API OpenAPI contract: %v", err)
+	}
+	var document map[string]any
+	if err := yaml.Unmarshal(specData, &document); err != nil {
+		t.Fatalf("parse Platform API OpenAPI contract: %v", err)
+	}
+	components, _ := document["components"].(map[string]any)
+	schemas, _ := components["schemas"].(map[string]any)
+	stageRun, ok := schemas["StageRun"].(map[string]any)
+	if !ok {
+		t.Fatal("StageRun schema not found")
+	}
+	properties, _ := stageRun["properties"].(map[string]any)
+	status, ok := properties["status"].(map[string]any)
+	if !ok {
+		t.Fatal("StageRun.status schema not found")
+	}
+	enumRaw, ok := status["enum"].([]any)
+	if !ok {
+		t.Fatal("StageRun.status has no enum")
+	}
+	got := make([]string, 0, len(enumRaw))
+	for _, entry := range enumRaw {
+		value, ok := entry.(string)
+		if !ok {
+			t.Fatalf("StageRun.status enum entry %v is not a string", entry)
+		}
+		got = append(got, value)
+	}
+	want := []string{"pending", "running", "approved", "rejected", "skipped", "cancelled", "failed"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("StageRun.status enum = %v, want %v", got, want)
+	}
+}
+
 func validateExternalSchemaRefs(value any, openAPIDirectory string) error {
 	switch current := value.(type) {
 	case map[string]any:
