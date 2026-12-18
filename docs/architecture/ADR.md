@@ -696,14 +696,16 @@ The platform has no REST endpoint for listing runs or recording state transition
    does not change the timeout outcome; the fixed idempotency key makes
    retries safe because the audit store dedupes on
    `(workspace_id, idempotency_key)`. Zero events are emitted when
-   `expired = false` (the API kill or a decision won the race, the row was
-   already expired/decided, or the row is missing). The poll path that
-   discovers an already-expired row (`workflow/gates.go`) does not call
-   `Expire` and emits no event, and neither do `GateOutcome` timeouts without
-   a fired deadline. Race semantics: the single conditional UPDATE decides
-   which transition of `pending` wins — if the API kill or a decision got
-   there first, the worker expiry is a no-op with `expired = false` and only
-   the winning path's audit event exists.
+   `expired = false` (the API kill or a decision won the race, or the row was
+   already expired/decided), and when the expiry activity errors: a missing
+   row surfaces as `ErrNotFound`, which reaches the warning branch and emits
+   no event. The poll path that discovers an already-expired row
+   (`workflow/gates.go`) does not call `Expire` and emits no event, and
+   neither do `GateOutcome` timeouts without a fired deadline. Race
+   semantics: the single conditional UPDATE decides which transition of
+   `pending` wins — if the API kill or a decision got there first, the worker
+   expiry is a no-op with `expired = false` and only the winning path's audit
+   event exists.
    Known limitations (tracked in #212): `stage_runs` rows are created
    `pending` and never transitioned in current production, and `task_runs` rows
    are not created by production code; this holds until the stage/task status
