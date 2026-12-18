@@ -87,7 +87,17 @@ type RunWorkflowSuite struct {
 	childIDs          []string
 	stageRunCalls     []workeract.CreateStageRunInput
 	stageRunIDs       map[string]string
-	outcomeCalls      []workeract.UpdateRunOutcomeInput
+	// Stage status lifecycle (#212 Part 2): the fake models the store guard
+	// (pending/running/terminal per stage id), records every update call and
+	// whether the target stage row already existed when the update ran.
+	stageStatusCalls         []workeract.UpdateStageRunStatusInput
+	stageStatuses            map[string]string
+	stageRunIDSet            map[string]bool
+	stageStatusCreatedBefore []bool
+	// stageStatusGuardMiss forces Applied == false for every stage update so
+	// the guard-miss logging path is exercised.
+	stageStatusGuardMiss bool
+	outcomeCalls         []workeract.UpdateRunOutcomeInput
 	// Outcome write control (#190): outcomeApplied models the store guard
 	// (false = the run is already closed, Applied == false), outcomeStored is
 	// the terminal outcome the guard reports back, and the failure knob
@@ -252,6 +262,11 @@ func (s *RunWorkflowSuite) resetEnv() {
 	s.childIDs = nil
 	s.stageRunCalls = nil
 	s.stageRunIDs = map[string]string{}
+	s.stageStatusCalls = nil
+	s.stageStatuses = map[string]string{}
+	s.stageRunIDSet = map[string]bool{}
+	s.stageStatusCreatedBefore = nil
+	s.stageStatusGuardMiss = false
 	s.outcomeCalls = nil
 	s.outcomeApplied = true
 	s.outcomeStored = ""
@@ -338,12 +353,42 @@ func (s *RunWorkflowSuite) registerActivities() {
 		key := fmt.Sprintf("stagerun:%s", in.IdempotencyKey)
 		id := uuid.NewSHA1(uuid.NameSpaceURL, []byte(key)).String()
 		s.stageRunIDs[in.IdempotencyKey] = id
+		s.stageRunIDSet[id] = true
+		// Idempotent create: a repeated ensureStageRun for the same key returns
+		// the existing row without resetting its status.
+		status, ok := s.stageStatuses[id]
+		if !ok {
+			status = string(runs.StageStatusPending)
+			s.stageStatuses[id] = status
+		}
 		return workeract.CreateStageRunOutput{
 			StageRunID: id,
-			Status:     "pending",
-			Created:    true,
+			Status:     status,
+			Created:    !ok,
 		}, nil
 	}, activity.RegisterOptions{Name: CreateStageRunActivityName})
+
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.UpdateStageRunStatusInput) (workeract.UpdateStageRunStatusOutput, error) {
+		s.stageStatusCalls = append(s.stageStatusCalls, in)
+		id := in.StageRunID.String()
+		s.stageStatusCreatedBefore = append(s.stageStatusCreatedBefore, s.stageRunIDSet[id])
+		current := s.stageStatuses[id]
+		if s.stageStatusGuardMiss || current != in.From {
+			// The guarded WHERE matched no row: report the stored status and
+			// leave it unchanged (first writer wins).
+			return workeract.UpdateStageRunStatusOutput{
+				StageRunID: id,
+				Status:     current,
+				Applied:    false,
+			}, nil
+		}
+		s.stageStatuses[id] = in.To
+		return workeract.UpdateStageRunStatusOutput{
+			StageRunID: id,
+			Status:     in.To,
+			Applied:    true,
+		}, nil
+	}, activity.RegisterOptions{Name: UpdateStageRunStatusActivityName})
 
 	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.UpdateRunStatusInput) (workeract.UpdateRunStatusOutput, error) {
 		if s.updateHardErr != nil {
@@ -1903,4 +1948,187 @@ func (s *RunWorkflowSuite) TestPanicOutcomeDeterministicAcrossExecutions() {
 
 	s.Equal(firstCall, secondCall, "the outcome write must be identical across executions")
 	s.Equal(firstErr, secondErr, "the panic error must be identical across executions")
+}
+
+// ── Stage lifecycle wiring (#212 Part 2) ──────────────────────────
+
+// TestStageLifecycle_RunningAndApprovedOnAcceptedTransition pins the normal
+// stage lifecycle: ensureStageRun creates the row before pending → running on
+// state start, and each accepted transition closes the current stage row as
+// approved (agent states and the passed human gate alike).
+func (s *RunWorkflowSuite) TestStageLifecycle_RunningAndApprovedOnAcceptedTransition() {
+	workspace := uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001")
+	key := "stage-lifecycle-normal-1"
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:    workspace,
+		IdempotencyKey: key,
+		Name:           "stage lifecycle normal",
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal("design", result.Status)
+
+	runID := runs.RunID(workspace, key)
+	states := []string{"idea", "research", "requirements", "requirements_review"}
+	// One running write and one terminal write per accepted transition.
+	s.Require().Len(s.stageStatusCalls, 2*len(states))
+	for i, state := range states {
+		stageKey := fmt.Sprintf("%s:%s:%d", runID, state, 1)
+		stageRunID := s.stageRunIDs[stageKey]
+		s.Require().NotEmpty(stageRunID, "stage run for %s must be created", state)
+
+		running := s.stageStatusCalls[2*i]
+		s.Equal(workspace, running.WorkspaceID)
+		s.Equal(stageRunID, running.StageRunID.String())
+		s.Equal(string(runs.StageStatusPending), running.From)
+		s.Equal(string(runs.StageStatusRunning), running.To)
+
+		terminal := s.stageStatusCalls[2*i+1]
+		s.Equal(stageRunID, terminal.StageRunID.String())
+		s.Equal(string(runs.StageStatusRunning), terminal.From)
+		s.Equal(string(runs.StageStatusApproved), terminal.To,
+			"state %s must close approved on an accepted transition", state)
+	}
+	// ensureStageRun always precedes the running write: no stage row ever goes
+	// running without an existing row.
+	for i, created := range s.stageStatusCreatedBefore {
+		s.Truef(created, "stage update %d must target an already-created stage row", i)
+	}
+	for _, id := range s.stageRunIDs {
+		s.Equal(string(runs.StageStatusApproved), s.stageStatuses[id],
+			"every stage row must end terminal")
+	}
+}
+
+// TestStageLifecycle_RepeatedCycleNewRowOldStaysTerminal pins the feedback
+// loop case: the re-entered state gets a NEW stage row (cycle suffix in the
+// key), the old row stays terminal approved, and it is never written again.
+func (s *RunWorkflowSuite) TestStageLifecycle_RepeatedCycleNewRowOldStaysTerminal() {
+	s.contractJSON = []byte(`{
+		"version":"1.0",
+		"states":[{"id":"monitoring","worker":"scheduled"},{"id":"research","worker":"agent"}],
+		"transitions":[
+			{"id":"3.14","from":"monitoring","to":"research","initiator":"scheduled","gate":null,"condition":"feedback task","error":{"status":"stay_in_state","audit":true,"escalation":"none"}},
+			{"id":"3.99","from":"research","to":"monitoring","initiator":"scheduled","gate":null,"condition":"report","error":{"status":"stay_in_state","audit":true,"escalation":"none"}}
+		]
+	}`)
+	s.createRunOut.Status = "monitoring"
+
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{
+			To: "research", Actor: "scheduler",
+		})
+	}, 1*time.Millisecond)
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(TransitionRequestSignalName, TransitionCommand{
+			To: "monitoring", Actor: "scheduler",
+		})
+	}, 2*time.Millisecond)
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:       uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey:    "stage-lifecycle-cycle-1",
+		Name:              "stage lifecycle repeated cycle",
+		MaxFeedbackCycles: 2,
+	})
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal("monitoring", result.Status)
+
+	s.Require().Len(s.stageRunCalls, 2)
+	s.NotEqual(s.stageRunCalls[0].IdempotencyKey, s.stageRunCalls[1].IdempotencyKey,
+		"re-entered state must get a fresh cycle key")
+	oldID := s.stageRunIDs[s.stageRunCalls[0].IdempotencyKey]
+	newID := s.stageRunIDs[s.stageRunCalls[1].IdempotencyKey]
+	s.NotEqual(oldID, newID, "repeated cycle must create a NEW stage row")
+
+	updatesByID := map[string][]workeract.UpdateStageRunStatusInput{}
+	for _, in := range s.stageStatusCalls {
+		updatesByID[in.StageRunID.String()] = append(updatesByID[in.StageRunID.String()], in)
+	}
+	for _, id := range []string{oldID, newID} {
+		calls := updatesByID[id]
+		s.Require().Len(calls, 2, "each stage row gets one running and one terminal write")
+		s.Equal(string(runs.StageStatusPending), calls[0].From)
+		s.Equal(string(runs.StageStatusRunning), calls[0].To)
+		s.Equal(string(runs.StageStatusRunning), calls[1].From)
+		s.Equal(string(runs.StageStatusApproved), calls[1].To)
+	}
+	s.Equal(string(runs.StageStatusApproved), s.stageStatuses[oldID],
+		"the old cycle stage row must stay terminal")
+	s.Equal(string(runs.StageStatusApproved), s.stageStatuses[newID])
+}
+
+// TestStageLifecycle_GuardMissLoggedNotFailed pins the guard-miss contract: a
+// stage update whose WHERE matches no row (Applied == false) is logged at info
+// and never fails or retries the workflow.
+func (s *RunWorkflowSuite) TestStageLifecycle_GuardMissLoggedNotFailed() {
+	s.stageStatusGuardMiss = true
+	key := "stage-lifecycle-guard-miss-1"
+
+	result, err := s.runWorkflow(RunInput{
+		WorkspaceID:    uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001"),
+		IdempotencyKey: key,
+		Name:           "stage lifecycle guard miss",
+	})
+	s.NoError(err, "a guard miss must never fail the workflow")
+	s.Require().NotNil(result)
+	s.Equal("design", result.Status)
+	s.True(s.logs.has("info", "stage run status not applied"),
+		"a guard miss must be logged at info")
+	// One call per transition point (4 running + 4 terminal): no retries.
+	s.Len(s.stageStatusCalls, 8)
+	s.expectTerminalOutcome(key, runs.OutcomeSucceeded)
+}
+
+// TestStageLifecycle_ReplayDeterminism pins that the stage lifecycle writes
+// are deterministic: two fresh executions with the same input schedule the
+// same sequence of activity calls with identical inputs (stage_run_id,
+// workspace, from, to).
+func (s *RunWorkflowSuite) TestStageLifecycle_ReplayDeterminism() {
+	workspace := uuid.MustParse("a1b2c3d4-0000-4000-8000-000000000001")
+	key := "stage-lifecycle-replay-1"
+	runOnce := func() []workeract.UpdateStageRunStatusInput {
+		s.resetEnv()
+		result, err := s.runWorkflow(RunInput{
+			WorkspaceID:    workspace,
+			IdempotencyKey: key,
+			Name:           "stage lifecycle replay",
+		})
+		s.Require().NoError(err)
+		s.Require().NotNil(result)
+		return append([]workeract.UpdateStageRunStatusInput(nil), s.stageStatusCalls...)
+	}
+
+	firstCalls := runOnce()
+	secondCalls := runOnce()
+	s.Require().Len(firstCalls, 8)
+	s.Equal(firstCalls, secondCalls,
+		"stage lifecycle writes must be identical across executions")
+	for _, c := range firstCalls {
+		s.NotEqual(uuid.Nil, c.StageRunID, "stage_run_id must be deterministic")
+	}
+}
+
+// TestStageTerminalStatus pins the terminal mapping derived from the contract
+// worker classification and the gate outcome. The contract defines no skipped
+// transition, so skipped is never emitted.
+func TestStageTerminalStatus(t *testing.T) {
+	data, err := os.ReadFile(fullContractPath())
+	if err != nil {
+		t.Fatalf("read contract: %v", err)
+	}
+	contract, err := statemachine.Parse(data)
+	if err != nil {
+		t.Fatalf("parse contract: %v", err)
+	}
+	if got := stageTerminalStatus(contract, "idea", true); got != runs.StageStatusApproved {
+		t.Errorf("agent state terminal status = %q, want approved", got)
+	}
+	if got := stageTerminalStatus(contract, "requirements_review", true); got != runs.StageStatusApproved {
+		t.Errorf("passed human gate terminal status = %q, want approved", got)
+	}
+	if got := stageTerminalStatus(contract, "requirements_review", false); got != runs.StageStatusRejected {
+		t.Errorf("rejected human gate terminal status = %q, want rejected", got)
+	}
 }

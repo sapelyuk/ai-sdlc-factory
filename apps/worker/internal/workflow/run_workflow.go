@@ -364,9 +364,21 @@ stateLoop:
 			cycle++
 		}
 
-		// Create StageRun for the current state.
+		// Create StageRun for the current state. The row is always created
+		// (or returned idempotently) before the running write below, both on
+		// the initial entry and on a repeated cycle, so a stage row never goes
+		// running without an existing row.
 		stageRunID, err := ensureStageRun(ctx, input, runID, current, contract, cycle)
 		if err != nil {
+			return nil, fmt.Errorf("run: stage %s: %w", current, err)
+		}
+
+		// pending → running when the state begins execution. One activity call
+		// per state entry: the row is created pending by ensureStageRun and
+		// moves to running before the agent child, the gate, or the evidence
+		// wait starts.
+		if err := updateStageRunStatus(ctx, input.WorkspaceID, stageRunID,
+			runs.StageStatusPending, runs.StageStatusRunning); err != nil {
 			return nil, fmt.Errorf("run: stage %s: %w", current, err)
 		}
 
@@ -413,6 +425,9 @@ stateLoop:
 		sequence++
 
 		// Evaluate gate (all types: auto, agent_review, human_approval).
+		// gatePassed tracks the gate outcome for the terminal stage write
+		// below; a gate-less transition is accepted without a gate.
+		gatePassed := true
 		if t.Gate != "" {
 			outcome, gateErr := WaitGate(ctx, WaitGateInput{
 				WorkspaceID: input.WorkspaceID,
@@ -427,6 +442,7 @@ stateLoop:
 			if gateErr != nil {
 				return nil, fmt.Errorf("run: gate %s: %w", t.Gate, gateErr)
 			}
+			gatePassed = outcome.IsPassed()
 			if !outcome.IsPassed() {
 				auditRejected(ctx, input, runID, stageRunID, current, t,
 					resolveActor(t, input), outcome.Reason, sequence)
@@ -467,6 +483,13 @@ stateLoop:
 			continue
 		}
 		retries = 0
+		// running → terminal on the accepted transition: the current stage
+		// row closes before the run moves to the next state.
+		terminal := stageTerminalStatus(contract, current, gatePassed)
+		if err := updateStageRunStatus(ctx, input.WorkspaceID, stageRunID,
+			runs.StageStatusRunning, terminal); err != nil {
+			return nil, fmt.Errorf("run: stage %s: %w", current, err)
+		}
 		current = t.To
 	}
 
@@ -520,6 +543,53 @@ func ensureStageRun(
 	return stageRunID, nil
 }
 
+// ── Stage run status ─────────────────────────────────────────────
+
+// updateStageRunStatus invokes UpdateStageRunStatusActivity for one guarded
+// stage transition (pending → running at state start, running → terminal on an
+// accepted transition). The call is a workflow activity with deterministic
+// inputs, so its result is recorded in the history and replay reproduces the
+// same call. A guard miss (Applied == false) is logged and never fails the
+// workflow: the row already moved on (a re-entered state after a gate
+// rejection, or a concurrent writer won) and the store guard is the authority.
+func updateStageRunStatus(
+	ctx workflow.Context,
+	workspaceID, stageRunID uuid.UUID,
+	from, to runs.StageStatus,
+) error {
+	var out activity.UpdateStageRunStatusOutput
+	if err := workflow.ExecuteActivity(ctx, UpdateStageRunStatusActivityName,
+		activity.UpdateStageRunStatusInput{
+			WorkspaceID: workspaceID,
+			StageRunID:  stageRunID,
+			From:        string(from),
+			To:          string(to),
+		}).Get(ctx, &out); err != nil {
+		return err
+	}
+	if !out.Applied {
+		workflow.GetLogger(ctx).Info("stage run status not applied",
+			"stage_run_id", stageRunID,
+			"requested_from", string(from),
+			"requested_to", string(to),
+			"stored", out.Status)
+	}
+	return nil
+}
+
+// stageTerminalStatus derives the terminal stage_runs.status of an accepted
+// transition from the state's worker classification and the gate outcome.
+// Agent states close approved; human gates close approved or rejected per the
+// gate outcome. The contract defines no skipped transition, so this writer
+// never emits StageStatusSkipped (derived from sdlc_transitions.json, not
+// invented).
+func stageTerminalStatus(contract *statemachine.Contract, state string, gatePassed bool) runs.StageStatus {
+	if contract.Worker(state) == statemachine.WorkerHuman && !gatePassed {
+		return runs.StageStatusRejected
+	}
+	return runs.StageStatusApproved
+}
+
 // ── Agent child ──────────────────────────────────────────────────
 
 // runAgentChild starts a child TaskRunWorkflow for an agent state and returns
@@ -539,9 +609,9 @@ func runAgentChild(
 		WorkflowID: fmt.Sprintf("task-run-%s", taskRunID),
 	})
 	// A kill propagates to this child through the context scope (not
-	// ParentClosePolicy). DB stage_runs rows stay "pending" and task_runs rows
-	// are not created by production code — tracked in #212 until the stage/task
-	// status writers are wired.
+	// ParentClosePolicy). RunWorkflow writes the stage_runs lifecycle around
+	// this child; task_runs rows are not created by production code — tracked
+	// in #212 until the task status writers are wired.
 	// Only the task-level pair is forwarded: the run/day limits of RunInput
 	// stay aggregate-only, so a child must never see the run budget as its own
 	// per-task override. The task-level pair is defined by SYSTEM_DESIGN.md §7
@@ -685,9 +755,9 @@ func returnToSender(
 		WorkflowID: fmt.Sprintf("task-run-%s", taskRunID),
 	})
 	// A kill propagates to this rework child through the context scope (not
-	// ParentClosePolicy). DB stage_runs rows stay "pending" and task_runs rows
-	// are not created by production code — tracked in #212 until the stage/task
-	// status writers are wired.
+	// ParentClosePolicy). RunWorkflow writes the stage_runs lifecycle around
+	// this child; task_runs rows are not created by production code — tracked
+	// in #212 until the task status writers are wired.
 	// Same rule as runAgentChild: only the task-level pair is forwarded, the
 	// run/day limits stay aggregate-only. The task-level pair is defined by
 	// SYSTEM_DESIGN.md §7 (max_cost_usd / max_steps, task level) and
