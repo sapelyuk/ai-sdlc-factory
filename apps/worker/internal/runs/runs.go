@@ -104,21 +104,26 @@ func (o RunOutcome) Valid() bool {
 	}
 }
 
-// StageStatus is one of the stage_runs.status values (migration 0002).
+// StageStatus is one of the stage_runs.status values (migrations 0002 and
+// 0020).
 type StageStatus string
 
 const (
-	StageStatusPending  StageStatus = "pending"
-	StageStatusRunning  StageStatus = "running"
-	StageStatusApproved StageStatus = "approved"
-	StageStatusRejected StageStatus = "rejected"
-	StageStatusSkipped  StageStatus = "skipped"
+	StageStatusPending   StageStatus = "pending"
+	StageStatusRunning   StageStatus = "running"
+	StageStatusApproved  StageStatus = "approved"
+	StageStatusRejected  StageStatus = "rejected"
+	StageStatusSkipped   StageStatus = "skipped"
+	StageStatusCancelled StageStatus = "cancelled"
+	StageStatusFailed    StageStatus = "failed"
 )
 
-// Valid reports whether s is one of the five stage statuses.
+// Valid reports whether s is one of the seven stage statuses.
 func (s StageStatus) Valid() bool {
 	switch s {
-	case StageStatusPending, StageStatusRunning, StageStatusApproved, StageStatusRejected, StageStatusSkipped:
+	case StageStatusPending, StageStatusRunning, StageStatusApproved,
+		StageStatusRejected, StageStatusSkipped, StageStatusCancelled,
+		StageStatusFailed:
 		return true
 	default:
 		return false
@@ -127,7 +132,13 @@ func (s StageStatus) Valid() bool {
 
 // Terminal reports whether the status closes the stage.
 func (s StageStatus) Terminal() bool {
-	return s == StageStatusApproved || s == StageStatusRejected || s == StageStatusSkipped
+	switch s {
+	case StageStatusApproved, StageStatusRejected, StageStatusSkipped,
+		StageStatusCancelled, StageStatusFailed:
+		return true
+	default:
+		return false
+	}
 }
 
 // TaskStatus is one of the task_runs.status values (migration 0002).

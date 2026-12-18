@@ -57,7 +57,11 @@ func TestRunOutcomeValid(t *testing.T) {
 }
 
 func TestStageStatusValidAndTerminal(t *testing.T) {
-	for _, status := range []StageStatus{StageStatusPending, StageStatusRunning, StageStatusApproved, StageStatusRejected, StageStatusSkipped} {
+	for _, status := range []StageStatus{
+		StageStatusPending, StageStatusRunning, StageStatusApproved,
+		StageStatusRejected, StageStatusSkipped, StageStatusCancelled,
+		StageStatusFailed,
+	} {
 		assert.True(t, status.Valid(), "stage status %q must be valid", status)
 	}
 	assert.False(t, StageStatus("done").Valid())
@@ -66,6 +70,8 @@ func TestStageStatusValidAndTerminal(t *testing.T) {
 	assert.True(t, StageStatusApproved.Terminal())
 	assert.True(t, StageStatusRejected.Terminal())
 	assert.True(t, StageStatusSkipped.Terminal())
+	assert.True(t, StageStatusCancelled.Terminal())
+	assert.True(t, StageStatusFailed.Terminal())
 }
 
 func TestTaskStatusValidAndTerminal(t *testing.T) {

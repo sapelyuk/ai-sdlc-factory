@@ -277,7 +277,7 @@ func (s *PostgresStore) UpdateStageRunStatus(ctx context.Context, params UpdateS
 			SET status = $2,
 			    started_at = CASE WHEN $2 = 'running' AND started_at IS NULL
 			                      THEN now() ELSE started_at END,
-			    completed_at = CASE WHEN $2 IN ('approved', 'rejected', 'skipped')
+			    completed_at = CASE WHEN $2 IN ('approved', 'rejected', 'skipped', 'cancelled', 'failed')
 			                        THEN now() ELSE completed_at END,
 			    updated_at = now()
 			WHERE id = $1 AND status = $3`,

@@ -570,6 +570,28 @@ func TestUpdateStageRunStatus_Replay(t *testing.T) {
 	assert.False(t, res.Applied)
 }
 
+func TestUpdateStageRunStatus_StampsCompletedAtForCancelledAndFailed(t *testing.T) {
+	for _, to := range []StageStatus{StageStatusCancelled, StageStatusFailed} {
+		t.Run(string(to), func(t *testing.T) {
+			ws, runID, id := uuid.New(), uuid.New(), uuid.New()
+			row := stageRowValues(id, runID, ws)
+			row[5] = string(to)
+			tx := &fakeTx{execTags: []string{"UPDATE 1"}, rows: []pgx.Row{fakeRow{values: row}}}
+			store := &PostgresStore{pool: &fakePool{tx: tx}}
+
+			res, err := store.UpdateStageRunStatus(context.Background(), UpdateStageRunStatusParams{
+				WorkspaceID: ws, StageRunID: id, From: StageStatusRunning, To: to,
+			})
+			require.NoError(t, err)
+			assert.True(t, res.Applied)
+			assert.Equal(t, to, res.StageRun.Status)
+			require.Len(t, tx.execSQL, 1)
+			assert.Contains(t, tx.execSQL[0], "'cancelled', 'failed'",
+				"cancelled and failed must stamp completed_at")
+		})
+	}
+}
+
 func TestUpdateStageRunStatus_NotFoundAndInvalid(t *testing.T) {
 	tx := &fakeTx{
 		execTags: []string{"UPDATE 0"},
