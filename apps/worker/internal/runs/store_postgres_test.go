@@ -610,6 +610,110 @@ func TestUpdateStageRunStatus_NotFoundAndInvalid(t *testing.T) {
 	assert.ErrorIs(t, err, ErrInvalidParams)
 }
 
+// ── CreateTaskRun ──────────────────────────────────────────
+
+func TestCreateTaskRun_InsertsPendingTask(t *testing.T) {
+	ws, stageID, taskID, agentID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	tx := &fakeTx{
+		execTags: []string{"INSERT 0 1"},
+		rows:     []pgx.Row{fakeRow{values: taskRowValues(taskID, stageID, ws, agentID)}},
+	}
+	store := &PostgresStore{pool: &fakePool{tx: tx}}
+
+	res, err := store.CreateTaskRun(context.Background(), CreateTaskRunParams{
+		WorkspaceID: ws, TaskRunID: taskID, StageRunID: stageID, Name: "task", AgentID: agentID,
+	})
+	require.NoError(t, err)
+	assert.True(t, res.Created)
+	assert.Equal(t, taskID, res.TaskRun.ID)
+	assert.Equal(t, TaskStatusPending, res.TaskRun.Status)
+	assert.True(t, tx.committed)
+	require.Len(t, tx.execSQL, 1)
+	assert.Contains(t, tx.execSQL[0], "INSERT INTO task_runs")
+	assert.Contains(t, tx.execSQL[0], "ON CONFLICT (id) DO NOTHING",
+		"the create must be guarded by the deterministic primary key")
+}
+
+func TestCreateTaskRun_RepeatedIDReturnsExistingRow(t *testing.T) {
+	ws, stageID, taskID, agentID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	row := taskRowValues(taskID, stageID, ws, agentID)
+	row[5] = "completed"
+	tx := &fakeTx{
+		execTags: []string{"INSERT 0 0"},
+		rows:     []pgx.Row{fakeRow{values: row}},
+	}
+	store := &PostgresStore{pool: &fakePool{tx: tx}}
+
+	res, err := store.CreateTaskRun(context.Background(), CreateTaskRunParams{
+		WorkspaceID: ws, TaskRunID: taskID, StageRunID: stageID, Name: "task", AgentID: agentID,
+	})
+	require.NoError(t, err)
+	assert.False(t, res.Created, "a repeated deterministic ID must not insert a duplicate")
+	assert.Equal(t, TaskStatusCompleted, res.TaskRun.Status,
+		"the existing row is returned unchanged")
+}
+
+func TestCreateTaskRun_RejectsInvalidParamsBeforeTouchingThePool(t *testing.T) {
+	store := NewPostgresStore(nil)
+	valid := CreateTaskRunParams{
+		WorkspaceID: uuid.New(), TaskRunID: uuid.New(), StageRunID: uuid.New(),
+		Name: "task", AgentID: uuid.New(),
+	}
+	tests := []struct {
+		name   string
+		mutate func(*CreateTaskRunParams)
+	}{
+		{name: "workspace", mutate: func(p *CreateTaskRunParams) { p.WorkspaceID = uuid.Nil }},
+		{name: "task run", mutate: func(p *CreateTaskRunParams) { p.TaskRunID = uuid.Nil }},
+		{name: "stage run", mutate: func(p *CreateTaskRunParams) { p.StageRunID = uuid.Nil }},
+		{name: "agent", mutate: func(p *CreateTaskRunParams) { p.AgentID = uuid.Nil }},
+		{name: "name", mutate: func(p *CreateTaskRunParams) { p.Name = " " }},
+		{name: "name too long", mutate: func(p *CreateTaskRunParams) { p.Name = strings.Repeat("x", 257) }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			params := valid
+			test.mutate(&params)
+			_, err := store.CreateTaskRun(context.Background(), params)
+			assert.ErrorIs(t, err, ErrInvalidParams,
+				"invalid params must be reported before the nil pool guard")
+		})
+	}
+}
+
+func TestCreateTaskRun_RequiresPool(t *testing.T) {
+	_, err := NewPostgresStore(nil).CreateTaskRun(context.Background(), CreateTaskRunParams{
+		WorkspaceID: uuid.New(), TaskRunID: uuid.New(), StageRunID: uuid.New(),
+		Name: "task", AgentID: uuid.New(),
+	})
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrInvalidParams)
+}
+
+func TestCreateTaskRun_ExecError(t *testing.T) {
+	tx := &fakeTx{execErr: errors.New("foreign key violation")}
+	store := &PostgresStore{pool: &fakePool{tx: tx}}
+	_, err := store.CreateTaskRun(context.Background(), CreateTaskRunParams{
+		WorkspaceID: uuid.New(), TaskRunID: uuid.New(), StageRunID: uuid.New(),
+		Name: "task", AgentID: uuid.New(),
+	})
+	require.Error(t, err)
+	assert.True(t, tx.rolledBack)
+}
+
+func TestCreateTaskRun_SelectNoRows(t *testing.T) {
+	tx := &fakeTx{
+		execTags: []string{"INSERT 0 0"},
+		rows:     []pgx.Row{fakeRow{err: pgx.ErrNoRows}},
+	}
+	store := &PostgresStore{pool: &fakePool{tx: tx}}
+	_, err := store.CreateTaskRun(context.Background(), CreateTaskRunParams{
+		WorkspaceID: uuid.New(), TaskRunID: uuid.New(), StageRunID: uuid.New(),
+		Name: "task", AgentID: uuid.New(),
+	})
+	assert.ErrorIs(t, err, ErrNotFound)
+}
+
 // ── UpdateTaskRunStatus ────────────────────────────────────
 
 func TestUpdateTaskRunStatus_Applied(t *testing.T) {

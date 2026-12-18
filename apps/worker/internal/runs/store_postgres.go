@@ -320,6 +320,40 @@ func (s *PostgresStore) UpdateStageRunStatus(ctx context.Context, params UpdateS
 	return out, nil
 }
 
+// CreateTaskRun inserts a pending task run with the deterministic TaskRunID.
+// The insert is guarded by ON CONFLICT (id) DO NOTHING, mirroring
+// CreateStageRun: a retried create returns the existing row with
+// Created == false instead of duplicating it.
+func (s *PostgresStore) CreateTaskRun(ctx context.Context, params CreateTaskRunParams) (CreateTaskRunResult, error) {
+	if err := validateCreateTaskRun(params); err != nil {
+		return CreateTaskRunResult{}, err
+	}
+	var out CreateTaskRunResult
+	err := s.inTenant(ctx, params.WorkspaceID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO task_runs (id, stage_run_id, workspace_id, name, agent_id, status)
+			VALUES ($1, $2, $3, $4, $5, $6)
+			ON CONFLICT (id) DO NOTHING`,
+			params.TaskRunID, params.StageRunID, params.WorkspaceID, params.Name,
+			params.AgentID, string(TaskStatusPending))
+		if err != nil {
+			return err
+		}
+		out.Created = tag.RowsAffected() > 0
+		task, err := scanTaskRun(tx.QueryRow(ctx,
+			`SELECT `+taskRunColumns+` FROM task_runs WHERE id = $1`, params.TaskRunID))
+		if err != nil {
+			return err
+		}
+		out.TaskRun = task
+		return nil
+	})
+	if err != nil {
+		return CreateTaskRunResult{}, wrap("create task run", err)
+	}
+	return out, nil
+}
+
 // UpdateTaskRunStatus performs the guarded task transition. started_at and
 // completed_at follow the same rule as for stage runs. The guard/replay
 // semantics match UpdateRunStatus.
@@ -514,6 +548,14 @@ func validateCreateStageRun(params CreateStageRunParams) error {
 		return fmt.Errorf("runs: create stage run: stage order must not be negative: %w", ErrInvalidParams)
 	}
 	return nil
+}
+
+func validateCreateTaskRun(params CreateTaskRunParams) error {
+	if params.WorkspaceID == uuid.Nil || params.TaskRunID == uuid.Nil ||
+		params.StageRunID == uuid.Nil || params.AgentID == uuid.Nil {
+		return fmt.Errorf("runs: create task run: workspace, task run, stage run and agent IDs are required: %w", ErrInvalidParams)
+	}
+	return validateName("task", params.Name, 256)
 }
 
 func validateName(kind, name string, max int) error {

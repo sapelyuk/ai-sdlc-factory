@@ -89,6 +89,10 @@ type fakeTaskRunStore struct {
 	lastUpdate  runs.UpdateTaskRunStatusParams
 }
 
+func (s *fakeTaskRunStore) CreateTaskRun(_ context.Context, _ runs.CreateTaskRunParams) (runs.CreateTaskRunResult, error) {
+	return runs.CreateTaskRunResult{}, nil
+}
+
 func (s *fakeTaskRunStore) UpdateTaskRunStatus(_ context.Context, params runs.UpdateTaskRunStatusParams) (runs.UpdateTaskRunStatusResult, error) {
 	s.updateCalls++
 	s.lastUpdate = params
