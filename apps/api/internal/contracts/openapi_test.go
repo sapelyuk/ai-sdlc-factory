@@ -198,6 +198,21 @@ func TestPlatformAPIRunDetailSpecsSnapshotSchema(t *testing.T) {
 	if additional, ok := snapshot["additionalProperties"].(bool); !ok || additional {
 		t.Errorf("specs_snapshot additionalProperties = %v, want false", snapshot["additionalProperties"])
 	}
+	requiredRaw, ok := snapshot["required"].([]any)
+	if !ok {
+		t.Fatal("specs_snapshot has no required list")
+	}
+	required := make([]string, 0, len(requiredRaw))
+	for _, entry := range requiredRaw {
+		value, ok := entry.(string)
+		if !ok {
+			t.Fatalf("specs_snapshot.required entry %v is not a string", entry)
+		}
+		required = append(required, value)
+	}
+	if wantRequired := []string{"team_version", "process_version", "role_versions"}; !reflect.DeepEqual(required, wantRequired) {
+		t.Errorf("specs_snapshot.required = %v, want %v", required, wantRequired)
+	}
 	snapshotProperties, ok := snapshot["properties"].(map[string]any)
 	if !ok {
 		t.Fatal("specs_snapshot has no properties object")
@@ -224,9 +239,48 @@ func TestPlatformAPIRunDetailSpecsSnapshotSchema(t *testing.T) {
 	if roleVersionsType, _ := roleVersions["type"].(string); roleVersionsType != "array" {
 		t.Errorf("specs_snapshot.role_versions type = %q, want array", roleVersionsType)
 	}
-	roleVersionItems, _ := roleVersions["items"].(map[string]any)
-	if itemType, _ := roleVersionItems["type"].(string); itemType != "string" {
-		t.Errorf("specs_snapshot.role_versions.items.type = %q, want string", itemType)
+	roleVersionItems, ok := roleVersions["items"].(map[string]any)
+	if !ok {
+		t.Fatal("specs_snapshot.role_versions.items schema is not an object")
+	}
+	if itemType, _ := roleVersionItems["type"].(string); itemType != "object" {
+		t.Errorf("specs_snapshot.role_versions.items.type = %q, want object", itemType)
+	}
+	if additional, ok := roleVersionItems["additionalProperties"].(bool); !ok || additional {
+		t.Errorf("specs_snapshot.role_versions.items.additionalProperties = %v, want false", roleVersionItems["additionalProperties"])
+	}
+	itemRequiredRaw, ok := roleVersionItems["required"].([]any)
+	if !ok {
+		t.Fatal("specs_snapshot.role_versions.items has no required list")
+	}
+	itemRequired := make([]string, 0, len(itemRequiredRaw))
+	for _, entry := range itemRequiredRaw {
+		value, ok := entry.(string)
+		if !ok {
+			t.Fatalf("specs_snapshot.role_versions.items.required entry %v is not a string", entry)
+		}
+		itemRequired = append(itemRequired, value)
+	}
+	if wantRequired := []string{"name", "version"}; !reflect.DeepEqual(itemRequired, wantRequired) {
+		t.Errorf("specs_snapshot.role_versions.items.required = %v, want %v", itemRequired, wantRequired)
+	}
+	itemProperties, ok := roleVersionItems["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("specs_snapshot.role_versions.items has no properties object")
+	}
+	itemPropertyNames := make([]string, 0, len(itemProperties))
+	for key := range itemProperties {
+		itemPropertyNames = append(itemPropertyNames, key)
+	}
+	sort.Strings(itemPropertyNames)
+	if wantProperties := []string{"name", "version"}; !reflect.DeepEqual(itemPropertyNames, wantProperties) {
+		t.Errorf("specs_snapshot.role_versions.items.properties = %v, want exactly %v", itemPropertyNames, wantProperties)
+	}
+	for _, key := range []string{"name", "version"} {
+		property, _ := itemProperties[key].(map[string]any)
+		if propertyType, _ := property["type"].(string); propertyType != "string" {
+			t.Errorf("specs_snapshot.role_versions.items.properties.%s type = %q, want string", key, propertyType)
+		}
 	}
 }
 

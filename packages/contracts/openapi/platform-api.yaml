@@ -2380,7 +2380,14 @@ components:
                 role_versions:
                   type: array
                   items:
-                    type: string
+                    type: object
+                    additionalProperties: false
+                    required: [name, version]
+                    properties:
+                      name:
+                        type: string
+                      version:
+                        type: string
             pending_gate:
               nullable: true
               allOf:

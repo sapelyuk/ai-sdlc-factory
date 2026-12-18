@@ -562,8 +562,8 @@ that does not match the executed transition.
 6. **Version snapshots (amended 2026-12-18, issue #185).** `runs.specs_snapshot`
    (JSONB) stores the pinned versions the run executes against, per
    `SDLC_STATE_MACHINE.md` §9. The pinned field set is exactly the set the
-   registry resolver can currently resolve (`apps/api/internal/runs/handler/
-   handler.go`, `specsSnapshot`): `team_version`, `process_version`,
+   registry resolver can currently resolve (the `specsSnapshot` type in
+   `apps/api/internal/runs/handler/handler.go`): `team_version`, `process_version`,
    `role_versions[]`. These are the three keys `buildSnapshot` serializes.
    The fields previously listed here are deferred with explicit reasons:
    - `model_profiles[]` — no source in the schema or code: `model_profiles` is
