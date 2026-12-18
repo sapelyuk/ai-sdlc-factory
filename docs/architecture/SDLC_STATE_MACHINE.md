@@ -1,6 +1,6 @@
 # SDLC State Machine — ai-sdlc-factory
 
-**Version 1.10 · 18.12.2026**
+**Version 1.11 · 18.12.2026**
 
 ## 1. Overview
 
@@ -181,7 +181,16 @@ Two of these breakers do not by themselves escalate to a human:
 
 ## 9. Version snapshots for reproducibility
 
-Each Run pins: `role_versions[]`, `team_version`, `process_version`, `model_profiles[]`, `knowledge_snapshot_id`, `slp_version`, `slpr_version`, `am_version`.
+Each Run pins the resolvable snapshot set: `role_versions[]`, `team_version`,
+`process_version` (ADR-027 §6, amended 2026-12-18). `model_profiles[]`,
+`knowledge_snapshot_id`, `slp_version`, `slpr_version` and `am_version` are
+deferred: the registry read model does not supply them, `model_profiles` is a
+workspace-scoped unversioned table (migration 0001) with no team/role mapping,
+no knowledge-base snapshot concept exists (migration 0003), and semantic layers
+have per-node versions only with no layer-wide contract. `runs.slp_version`
+exists as a column but is never written (unused column). Snapshot equality is
+canonical/semantic JSON equality (JSONB normalizes key order and spacing), not
+byte-identical comparison.
 
 ## 10. Persistence
 
@@ -209,8 +218,10 @@ conflict fails the workflow and is escalated to a human (issue #40).
 - `stage_runs` is 1:1 with the 15 states; `(run_id, status)` is not unique
   because the Monitoring → Research feedback loop may repeat a state.
 - `runs.specs_snapshot` pins the versions of section 9 at run start and is
-  immutable: a replayed create command returns the existing run without
-  overwriting the pinned snapshot (ADR-027 §6).
+  immutable: the first `CreateRun` insert is the only writer, and a repeated
+  `idempotency_key` on `POST /api/v1/runs` returns `409 Conflict` without
+  overwriting the pinned snapshot (ADR-027 §6). Equality is semantic JSON
+  equality, not byte-identical comparison.
 - The run outcome is persisted separately in `runs.outcome` (ADR-027 §3,
   issue #190): `RunWorkflow` writes `succeeded` on normal completion and
   `failed` on failure completion — including a panic, where a deferred recover
@@ -232,6 +243,7 @@ conflict fails the workflow and is escalated to a human (issue #40).
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.11 | 18.12.2026 | Section 9: aligned the pinned snapshot set with the resolvable set (`role_versions[]`, `team_version`, `process_version`), deferred the remaining fields with reasons, documented `runs.slp_version` as an unused column; section 10: replay returns 409 Conflict and snapshot equality is semantic JSON equality (#185, ADR-027 §6). |
 | 1.10 | 18.12.2026 | Sections 2 and 7: a `scheduled` state waits for a `transition_request` signal until the feedback deadline (not a time-based trigger); the API rejects transitions with the `scheduled` initiator with 409 before signalling (#184, ADR-028 §4). |
 | 1.9 | 17.12.2026 | Section 2: per-state `worker` classification (`agent` / `human` / `external` / `scheduled`) mirrored in `sdlc_transitions.json`; documented its distinction from the organizational `Responsible` role and the transition `initiator` (#177). |
 | 1.8 | 16.12.2026 | Section 10: `failed` also covers the `RunWorkflow` panic path (a deferred recover records `failed` before re-panicking, #198). |

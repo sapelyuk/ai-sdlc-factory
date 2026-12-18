@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"sort"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -146,6 +148,85 @@ func TestPlatformAPIOpenAPIContract(t *testing.T) {
 	}
 	if err := validateExternalSchemaRefs(document, filepath.Dir(specPath)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestPlatformAPIRunDetailSpecsSnapshotSchema pins the RunDetail.specs_snapshot
+// contract to the resolvable snapshot set (ADR-027 point 6, issue #185): exactly
+// team_version, process_version and role_versions, closed to extra properties,
+// and nullable because legacy rows may still hold NULL.
+func TestPlatformAPIRunDetailSpecsSnapshotSchema(t *testing.T) {
+	_, sourceFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("could not locate OpenAPI contract test source")
+	}
+	repositoryRoot := filepath.Join(filepath.Dir(sourceFile), "..", "..", "..", "..")
+	specPath := filepath.Join(repositoryRoot, "packages", "contracts", "openapi", "platform-api.yaml")
+	specData, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatalf("read Platform API OpenAPI contract: %v", err)
+	}
+	var document map[string]any
+	if err := yaml.Unmarshal(specData, &document); err != nil {
+		t.Fatalf("parse Platform API OpenAPI contract: %v", err)
+	}
+	components, _ := document["components"].(map[string]any)
+	schemas, _ := components["schemas"].(map[string]any)
+	runDetail, ok := schemas["RunDetail"].(map[string]any)
+	if !ok {
+		t.Fatal("RunDetail schema not found")
+	}
+	allOf, ok := runDetail["allOf"].([]any)
+	if !ok || len(allOf) < 2 {
+		t.Fatal("RunDetail schema must declare an allOf with the detail projection")
+	}
+	detailPart, ok := allOf[1].(map[string]any)
+	if !ok {
+		t.Fatal("RunDetail allOf[1] is not an object")
+	}
+	properties, _ := detailPart["properties"].(map[string]any)
+	snapshot, ok := properties["specs_snapshot"].(map[string]any)
+	if !ok {
+		t.Fatal("RunDetail.specs_snapshot schema not found")
+	}
+	if got, _ := snapshot["type"].(string); got != "object" {
+		t.Errorf("specs_snapshot type = %q, want object", got)
+	}
+	if nullable, _ := snapshot["nullable"].(bool); !nullable {
+		t.Error("specs_snapshot must stay nullable for legacy NULL rows")
+	}
+	if additional, ok := snapshot["additionalProperties"].(bool); !ok || additional {
+		t.Errorf("specs_snapshot additionalProperties = %v, want false", snapshot["additionalProperties"])
+	}
+	snapshotProperties, ok := snapshot["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("specs_snapshot has no properties object")
+	}
+	want := []string{"process_version", "role_versions", "team_version"}
+	got := make([]string, 0, len(snapshotProperties))
+	for key := range snapshotProperties {
+		got = append(got, key)
+	}
+	sort.Strings(got)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("specs_snapshot properties = %v, want exactly %v", got, want)
+	}
+	for _, key := range []string{"team_version", "process_version"} {
+		property, _ := snapshotProperties[key].(map[string]any)
+		if propertyType, _ := property["type"].(string); propertyType != "string" {
+			t.Errorf("specs_snapshot.%s type = %q, want string", key, propertyType)
+		}
+	}
+	roleVersions, ok := snapshotProperties["role_versions"].(map[string]any)
+	if !ok {
+		t.Fatal("specs_snapshot.role_versions schema is not an object")
+	}
+	if roleVersionsType, _ := roleVersions["type"].(string); roleVersionsType != "array" {
+		t.Errorf("specs_snapshot.role_versions type = %q, want array", roleVersionsType)
+	}
+	roleVersionItems, _ := roleVersions["items"].(map[string]any)
+	if itemType, _ := roleVersionItems["type"].(string); itemType != "string" {
+		t.Errorf("specs_snapshot.role_versions.items.type = %q, want string", itemType)
 	}
 }
 

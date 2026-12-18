@@ -559,17 +559,36 @@ that does not match the executed transition.
    obtains a Temporal client and starts `RunWorkflow`; it does not create the
    run row itself. The workflow owns the run lifecycle from the first status
    write.
-6. **Version snapshots.** `runs.specs_snapshot` (JSONB) stores the pinned
-   versions the run executes against (`role_versions[]`, `team_version`,
-   `process_version`, `model_profiles[]`, `knowledge_snapshot_id`,
-   `slp_version`, `slpr_version`, `am_version`, per `SDLC_STATE_MACHINE.md`
-   §9). The snapshot is written once at run start and is immutable for the
-    life of the run: the idempotent `CreateRun` insert uses
-    `ON CONFLICT (id) DO NOTHING` (`id` is the UUIDv5 derived from the workspace
-    and idempotency key; the table has no `idempotency_key` column), so a
-    replayed command that
-    carries a different snapshot returns the existing run without overwriting
-    the pinned value.
+6. **Version snapshots (amended 2026-12-18, issue #185).** `runs.specs_snapshot`
+   (JSONB) stores the pinned versions the run executes against, per
+   `SDLC_STATE_MACHINE.md` §9. The pinned field set is exactly the set the
+   registry resolver can currently resolve (`apps/api/internal/runs/handler/
+   handler.go`, `specsSnapshot`): `team_version`, `process_version`,
+   `role_versions[]`. These are the three keys `buildSnapshot` serializes.
+   The fields previously listed here are deferred with explicit reasons:
+   - `model_profiles[]` — no source in the schema or code: `model_profiles` is
+     a workspace-scoped, unversioned table (migration 0001) with no team or
+     role mapping.
+   - `knowledge_snapshot_id` — no knowledge-base snapshot concept exists in
+     the schema (migration 0003).
+   - `slp_version`, `slpr_version`, `am_version` — semantic layers have
+     per-node versions only; there is no layer-wide version contract to pin.
+
+   The registry read model supplies none of the missing fields and is not
+   extended by this amendment (the Option B/C alternatives are rejected).
+   `runs.slp_version` exists as a column but is never written: the worker's
+   `CreateRun` insert omits it (`apps/worker/internal/runs/store_postgres.go`).
+   It is documented here as an unused column; no code or schema change is made.
+   The snapshot is written once at run start and is immutable for the life of
+   the run: the worker's `CreateRun` insert uses `ON CONFLICT (id) DO NOTHING`
+   (`id` is the UUIDv5 derived from the workspace and idempotency key; the
+   table has no `idempotency_key` column), so the first write is the only
+   writer. A replay is not served as "the existing run": `POST /api/v1/runs`
+   with a repeated `idempotency_key` returns `409 Conflict` (the run id is
+   deterministic) and does not overwrite the pinned snapshot. Snapshot equality
+   is canonical/semantic JSON equality, not byte-identical comparison:
+   PostgreSQL JSONB normalizes key order and spacing (the worker store test
+   compares with `require.JSONEq`).
 7. **StageRun granularity.** `stage_runs` is 1:1 with the 15 SDLC statuses:
    one StageRun per state, not one per `Process.stages[]` entry. A
    `Process.stages` entry may map to one or several SDLC statuses; the mapping
@@ -690,6 +709,7 @@ The platform has no REST endpoint for listing runs or recording state transition
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.20 | 18.12.2026 | ADR-027 §6: amended the `specs_snapshot` field set to the resolvable set (`team_version`, `process_version`, `role_versions[]`), deferred `model_profiles[]`, `knowledge_snapshot_id` and `slp_version`/`slpr_version`/`am_version` with reasons, documented `runs.slp_version` as an unused column, corrected replay semantics to `409 Conflict` and snapshot equality to canonical/semantic JSON equality (issue #185). |
 | 1.19 | 18.12.2026 | ADR-028 §4: API channel policy — the API rejects transitions whose initiator is `scheduled` with 409 before signalling (contract initiator data + one API predicate, worker unchanged); documents the accepted consequence (no production producer of monitoring → research) and the buffered-signal limitation for non-scheduled initiators (issue #184). |
 | 1.18 | 16.12.2026 | ADR-028 §5: kill switch expires pending approvals of the killed run after a successful `CancelWorkflow` (pending-only, idempotent, `approval_expired` audit) and documents non-kill terminal paths as the remaining limitation (issue #188). |
 | 1.17 | 16.12.2026 | ADR-027 §3: panic handling — a deferred `recover` in the `RunWorkflow` body coroutine records `failed` through the same guarded `recordOutcome` writer on a disconnected context before re-panicking unchanged; replay is deterministic; if the kill already recorded `cancelled`, the store guard rejects the `failed` write and the re-panic proceeds (issue #198). |
