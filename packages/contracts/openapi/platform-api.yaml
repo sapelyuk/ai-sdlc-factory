@@ -1075,6 +1075,9 @@ paths:
         state. The API validates the transition against the machine-readable
         table `packages/contracts/state-machine/sdlc_transitions.json`
         (ADR-027 point 2). An illegal transition returns 409 Conflict.
+        A transition whose contract initiator is `scheduled` (monitoring ->
+        research) is timer-owned and is also rejected with 409 Conflict before
+        any signal is sent (ADR-028 point 4, issue #184).
         The workflow is the single writer of `runs.status` (ADR-027 point 1).
         Requires operator role or higher.
       requestBody:
@@ -1099,7 +1102,14 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          description: |
+            Conflict: the transition is illegal, has a non-API-forwardable
+            (`scheduled`) initiator and is rejected before any signal is sent,
+            or the run workflow already completed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "422":
           $ref: "#/components/responses/ValidationError"
         "500":

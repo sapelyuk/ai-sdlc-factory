@@ -29,6 +29,14 @@ type Transition struct {
 	Gate      string `json:"gate"`
 }
 
+// Initiators of a transition (contract field "initiator").
+const (
+	InitiatorRunWorkflow      = "run_workflow"
+	InitiatorHumanApproval    = "human_approval"
+	InitiatorExternalEvidence = "external_evidence"
+	InitiatorScheduled        = "scheduled"
+)
+
 // Worker classifications of a state (contract field "worker").
 const (
 	WorkerAgent     = "agent"
@@ -173,6 +181,9 @@ func (c *Contract) Validate() error {
 		if !known[t.To] {
 			return fmt.Errorf("statemachine: %s: unknown to state %q: %w", t.ID, t.To, ErrInvalidContract)
 		}
+		if !validInitiator(t.Initiator) {
+			return fmt.Errorf("statemachine: %s: unknown initiator %q: %w", t.ID, t.Initiator, ErrInvalidContract)
+		}
 		key := pairKey(t.From, t.To)
 		if _, ok := byPair[key]; ok {
 			return fmt.Errorf("statemachine: duplicate transition %s -> %s: %w", t.From, t.To, ErrInvalidContract)
@@ -191,6 +202,15 @@ func (c *Contract) Find(from, to string) (Transition, bool) {
 	}
 	t, ok := c.byPair[pairKey(from, to)]
 	return t, ok
+}
+
+// IsAPIForwardable reports whether the transition may be requested through the
+// transitions REST endpoint. The channel rule keys off the transition initiator
+// (ADR-028 point 4): a scheduled transition is owned by the run workflow's timer
+// and is rejected by the API before any signal is sent. Only the scheduled
+// initiator is rejected; every other initiator stays API-forwardable.
+func IsAPIForwardable(t Transition) bool {
+	return t.Initiator != InitiatorScheduled
 }
 
 // HasState reports whether id is one of the contract states.
@@ -225,6 +245,14 @@ func (c *Contract) IsAgentState(id string) bool {
 }
 
 func pairKey(from, to string) string { return from + "\x00" + to }
+
+func validInitiator(v string) bool {
+	switch v {
+	case InitiatorRunWorkflow, InitiatorHumanApproval, InitiatorExternalEvidence, InitiatorScheduled:
+		return true
+	}
+	return false
+}
 
 func validWorker(v string) bool {
 	switch v {

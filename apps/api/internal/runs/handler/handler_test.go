@@ -550,6 +550,26 @@ func TestCreateTransition_409IllegalDoesNotSignal(t *testing.T) {
 	}
 }
 
+func TestCreateTransition_409ScheduledDoesNotSignal(t *testing.T) {
+	// Transition 3.14 (monitoring -> research) has the scheduled initiator: it
+	// is timer-owned, so the API rejects it with 409 before any signal is sent,
+	// exactly like an illegal pair.
+	detail := &domain.RunDetail{Run: domain.Run{ID: uuid.New(), Status: "monitoring", Outcome: "running"}}
+	repo := &fakeRepo{detail: detail}
+	wf := &fakeWorkflow{}
+	h, _ := newHandler(t, repo, wf, nil, nil)
+	router := newTestRouter(h)
+
+	rec := doRequest(router, http.MethodPost, "/api/v1/runs/"+detail.ID.String()+"/transitions",
+		`{"to":"research"}`, true)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409: %s", rec.Code, rec.Body.String())
+	}
+	if wf.signalCalls != 0 {
+		t.Fatalf("SignalWorkflow calls = %d, want 0: a scheduled transition must not reach the workflow", wf.signalCalls)
+	}
+}
+
 func TestCreateTransition_404RunNotFound(t *testing.T) {
 	repo := &fakeRepo{getErr: domain.ErrNotFound}
 	wf := &fakeWorkflow{}
@@ -677,11 +697,17 @@ func TestCreateTransition_503SignalUnavailable(t *testing.T) {
 }
 
 // TestTransitionContractParity is the contract test of the handler validator:
-// every documented transition of sdlc_transitions.json is accepted (202 and a
-// signal), so the handler guard cannot drift from the JSON table.
+// every API-forwardable transition of sdlc_transitions.json (14 of the 15 rows)
+// is accepted (202 and a signal), so the handler guard cannot drift from the
+// JSON table. The scheduled row (3.14) is covered by the 409 test above.
 func TestTransitionContractParity(t *testing.T) {
 	contract := loadTestContract(t)
+	apiTriggerable := 0
 	for _, tr := range contract.Transitions {
+		if !statemachine.IsAPIForwardable(tr) {
+			continue
+		}
+		apiTriggerable++
 		t.Run(tr.ID, func(t *testing.T) {
 			detail := &domain.RunDetail{Run: domain.Run{ID: uuid.New(), Status: tr.From, Outcome: "running"}}
 			repo := &fakeRepo{detail: detail}
@@ -699,6 +725,9 @@ func TestTransitionContractParity(t *testing.T) {
 				t.Fatalf("transition %s did not signal the workflow", tr.ID)
 			}
 		})
+	}
+	if apiTriggerable != 14 {
+		t.Fatalf("API-triggerable transitions = %d, want 14", apiTriggerable)
 	}
 }
 

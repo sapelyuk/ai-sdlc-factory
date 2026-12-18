@@ -1,6 +1,6 @@
 # SDLC State Machine — ai-sdlc-factory
 
-**Version 1.9 · 17.12.2026**
+**Version 1.10 · 18.12.2026**
 
 ## 1. Overview
 
@@ -44,7 +44,7 @@ whether to spawn an agent child from the contract `worker` field:
 - `agent` — `RunWorkflow` spawns an agent child (idea, research, requirements, design, architecture, planning, in_dev, code_review, qa).
 - `human` — waits for a human decision in the approval queue (requirements_review, architecture_review, release).
 - `external` — waits for external evidence such as CI or deploy health (build, deploy).
-- `scheduled` — waits for a time-based trigger (monitoring).
+- `scheduled` — waits for a `transition_request` signal until the feedback deadline (monitoring).
 
 `worker` is **not** the organizational `Responsible` role of the table above or
 `slp-core.yaml` (which names the team role that owns the artifacts), and it is
@@ -165,6 +165,10 @@ Two of these breakers do not by themselves escalate to a human:
 - A StageRun `deadline` that expires while the run waits for evidence records a
   `stay_in_state` audit record (`reason = "stage deadline exceeded"`) and stops
   waiting; it is not an escalation policy and does not change `runs.status`.
+- A `scheduled` state (monitoring) waits for a `transition_request` signal
+  until the feedback deadline, not for a time-based trigger. On deadline expiry
+  without a signal it records the same `stay_in_state` audit record, stays in
+  the scheduled state and ends the run as `succeeded` (§10).
 
 ## 8. Risk levels and autonomy
 
@@ -228,6 +232,7 @@ conflict fails the workflow and is escalated to a human (issue #40).
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.10 | 18.12.2026 | Sections 2 and 7: a `scheduled` state waits for a `transition_request` signal until the feedback deadline (not a time-based trigger); the API rejects transitions with the `scheduled` initiator with 409 before signalling (#184, ADR-028 §4). |
 | 1.9 | 17.12.2026 | Section 2: per-state `worker` classification (`agent` / `human` / `external` / `scheduled`) mirrored in `sdlc_transitions.json`; documented its distinction from the organizational `Responsible` role and the transition `initiator` (#177). |
 | 1.8 | 16.12.2026 | Section 10: `failed` also covers the `RunWorkflow` panic path (a deferred recover records `failed` before re-panicking, #198). |
 | 1.7 | 15.12.2026 | Section 4: gate implementation is the `RunWorkflow` → `WaitGate` path (`run_workflow.go`); section 10: a run/day budget abort maps to `runs.outcome='failed'` (#197, ADR-027 §3). |

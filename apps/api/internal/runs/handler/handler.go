@@ -330,9 +330,18 @@ func (h *RunHandler) CreateTransition(w http.ResponseWriter, r *http.Request) {
 	// The transition is validated against the machine-readable table before any
 	// signal is sent: an illegal pair returns 409 and the workflow never sees it
 	// (ADR-027 point 2, ADR-028 point 4).
-	if _, legal := h.contract.Find(detail.Status, req.To); !legal {
+	tr, legal := h.contract.Find(detail.Status, req.To)
+	if !legal {
 		writeError(w, http.StatusConflict,
 			"illegal transition from "+detail.Status+" to "+req.To)
+		return
+	}
+	// A scheduled transition is timer-owned and cannot be requested through the
+	// API: reject it with 409 and send no signal, exactly like an illegal pair
+	// (ADR-028 point 4).
+	if !statemachine.IsAPIForwardable(tr) {
+		writeError(w, http.StatusConflict,
+			"transition from "+detail.Status+" to "+req.To+" is not API-forwardable")
 		return
 	}
 

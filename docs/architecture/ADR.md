@@ -617,6 +617,21 @@ The platform has no REST endpoint for listing runs or recording state transition
 2. **RBAC split.** Read endpoints (`GET /api/v1/runs`, `GET /api/v1/runs/{id}`, `GET /api/v1/runs/{id}/stages`, `GET /api/v1/stages/{id}/tasks`) require `viewer` or higher. Write endpoints (`POST /api/v1/runs`, `POST /api/v1/runs/{id}/transitions`) require `operator` or higher. The kill switch (`POST /api/v1/runs/{id}/kill`) requires `owner` or `admin` (R3, ADR-013) and is already declared in OpenAPI as contract-only.
 3. **Create-run body.** `POST /api/v1/runs` accepts `name`, `goal`, `team_name`, `process_name`, and a **required** `idempotency_key`. Because the run UUID is derived from the key via `runs.RunID(workspace, idempotency_key)`, the key cannot be optional: a missing key is rejected with `422 ValidationError` rather than replaced by a server-generated UUID (which would break the derivation). The API resolves the team and process from the registry, builds the `specs_snapshot` (ADR-027 point 6), derives the run UUID, and passes it as `RunInput.RunID` to `RunWorkflow`. A resolution failure — an unknown `team_name` or `process_name` — is also rejected with `422 ValidationError`. This is the **defense-in-depth** guard: the workflow validates that the pinned `RunID` matches the store derivation (R0-fix, PR #181).
 4. **Transition endpoint.** `POST /api/v1/runs/{id}/transitions` accepts `to` (target SDLC state), optional `reason`, and optional `actor` (audit identity `human:<uuid>` or `agent:<id>`; defaults to the authenticated principal and is recorded in the `run_status_changed` audit event). The API validates the transition against `sdlc_transitions.json` (same contract the workflow uses, ADR-027 point 2) and, if legal, signals the Temporal workflow. If illegal, returns 409 Conflict.
+   **API channel policy (issue #184).** The channel rule keys off the
+   transition `initiator` (not the state `worker`): the API rejects a transition
+   whose initiator is `scheduled` (transition 3.14, monitoring → research) with
+   409 Conflict **before** signalling — zero signals, same response path and
+   audit semantics as an illegal pair. Only the `scheduled` initiator is
+   rejected; all other initiators stay API-forwardable. The rule lives in the
+   contract initiator data plus one API predicate (`IsAPIForwardable`); the
+   worker is unchanged and keeps accepting a direct Temporal
+   `transition_request` signal for scheduled states.
+   Accepted consequence: after this change no production producer of
+   monitoring → research exists (the API was the only one; the feedback
+   deadline ends the run as `succeeded`), and the owner files a follow-up issue
+   for the future producer. Known limitation (out of scope): a signal buffered
+   for an earlier state can still leak into a later state for non-scheduled
+   initiators.
 5. **Kill switch — design.** Option A: the API sends `CancelWorkflow` to
    `RunWorkflow`. The workflow's cancellation handler
    (`workflow.NewDisconnectedContext`) writes `runs.outcome = 'cancelled'` via
@@ -675,6 +690,7 @@ The platform has no REST endpoint for listing runs or recording state transition
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.19 | 18.12.2026 | ADR-028 §4: API channel policy — the API rejects transitions whose initiator is `scheduled` with 409 before signalling (contract initiator data + one API predicate, worker unchanged); documents the accepted consequence (no production producer of monitoring → research) and the buffered-signal limitation for non-scheduled initiators (issue #184). |
 | 1.18 | 16.12.2026 | ADR-028 §5: kill switch expires pending approvals of the killed run after a successful `CancelWorkflow` (pending-only, idempotent, `approval_expired` audit) and documents non-kill terminal paths as the remaining limitation (issue #188). |
 | 1.17 | 16.12.2026 | ADR-027 §3: panic handling — a deferred `recover` in the `RunWorkflow` body coroutine records `failed` through the same guarded `recordOutcome` writer on a disconnected context before re-panicking unchanged; replay is deterministic; if the kill already recorded `cancelled`, the store guard rejects the `failed` write and the re-panic proceeds (issue #198). |
 | 1.16 | 13.12.2026 | ADR-027 §3: the terminal-outcome write is awaited with uncapped, bounded-backoff retries — `RunWorkflow` (and the kill path) does not close while the outcome is unapplied; a guard rejection is first-writer-wins and not an error. Supersedes PR #192's 3-attempt swallow for the shared writer (issue #190). |
