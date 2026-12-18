@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -242,9 +243,27 @@ func TestPostgresStoreRunLifecycle(t *testing.T) {
 	assert.Equal(t, StageStatusFailed, stageFailed.StageRun.Status)
 	require.NotNil(t, stageFailed.StageRun.CompletedAt)
 
-	// ── Task runs ─────────────────────────────────────────────
+	// ── Task runs: guarded create and status transitions ─────
 	agentID := seedAgent(t, ctx, pool, ws)
-	taskID := seedTaskRun(t, ctx, pool, ws, stage1.StageRun.ID, agentID)
+	taskID := uuid.New()
+	taskCreated, err := store.CreateTaskRun(ctx, CreateTaskRunParams{
+		WorkspaceID: ws, TaskRunID: taskID, StageRunID: stage1.StageRun.ID,
+		Name: "task", AgentID: agentID,
+	})
+	require.NoError(t, err)
+	require.True(t, taskCreated.Created)
+	assert.Equal(t, taskID, taskCreated.TaskRun.ID)
+	assert.Equal(t, TaskStatusPending, taskCreated.TaskRun.Status)
+
+	// Idempotent create: the deterministic ID returns the existing row.
+	taskRetry, err := store.CreateTaskRun(ctx, CreateTaskRunParams{
+		WorkspaceID: ws, TaskRunID: taskID, StageRunID: stage1.StageRun.ID,
+		Name: "task (retry)", AgentID: agentID,
+	})
+	require.NoError(t, err)
+	assert.False(t, taskRetry.Created)
+	assert.Equal(t, taskID, taskRetry.TaskRun.ID)
+	assert.Equal(t, "task", taskRetry.TaskRun.Name, "the existing row wins over the retry payload")
 
 	taskRunning, err := store.UpdateTaskRunStatus(ctx, UpdateTaskRunStatusParams{
 		WorkspaceID: ws, TaskRunID: taskID,
@@ -253,19 +272,60 @@ func TestPostgresStoreRunLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, taskRunning.Applied)
 	require.NotNil(t, taskRunning.TaskRun.StartedAt)
+	assert.Nil(t, taskRunning.TaskRun.CompletedAt)
 
 	taskDone, err := store.UpdateTaskRunStatus(ctx, UpdateTaskRunStatusParams{
 		WorkspaceID: ws, TaskRunID: taskID,
 		From: TaskStatusRunning, To: TaskStatusCompleted,
 	})
 	require.NoError(t, err)
+	assert.True(t, taskDone.Applied)
 	require.NotNil(t, taskDone.TaskRun.CompletedAt)
 
+	// Replay of the same transition is idempotent (Applied == false).
+	taskReplay, err := store.UpdateTaskRunStatus(ctx, UpdateTaskRunStatusParams{
+		WorkspaceID: ws, TaskRunID: taskID,
+		From: TaskStatusRunning, To: TaskStatusCompleted,
+	})
+	require.NoError(t, err)
+	assert.False(t, taskReplay.Applied)
+
+	// Any other from-status is a conflict and changes nothing.
 	_, err = store.UpdateTaskRunStatus(ctx, UpdateTaskRunStatusParams{
 		WorkspaceID: ws, TaskRunID: taskID,
 		From: TaskStatusPending, To: TaskStatusRunning,
 	})
 	assert.ErrorIs(t, err, ErrConflict)
+
+	// A failed transition from running stamps completed_at too.
+	failedID := uuid.New()
+	_, err = store.CreateTaskRun(ctx, CreateTaskRunParams{
+		WorkspaceID: ws, TaskRunID: failedID, StageRunID: stage1.StageRun.ID,
+		Name: "failed-task", AgentID: agentID,
+	})
+	require.NoError(t, err)
+	_, err = store.UpdateTaskRunStatus(ctx, UpdateTaskRunStatusParams{
+		WorkspaceID: ws, TaskRunID: failedID,
+		From: TaskStatusPending, To: TaskStatusRunning,
+	})
+	require.NoError(t, err)
+	taskFailed, err := store.UpdateTaskRunStatus(ctx, UpdateTaskRunStatusParams{
+		WorkspaceID: ws, TaskRunID: failedID,
+		From: TaskStatusRunning, To: TaskStatusFailed,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, TaskStatusFailed, taskFailed.TaskRun.Status)
+	require.NotNil(t, taskFailed.TaskRun.CompletedAt)
+
+	// A missing agent violates the NOT NULL FK: the guarded insert fails.
+	_, err = store.CreateTaskRun(ctx, CreateTaskRunParams{
+		WorkspaceID: ws, TaskRunID: uuid.New(), StageRunID: stage1.StageRun.ID,
+		Name: "orphan", AgentID: uuid.New(),
+	})
+	require.Error(t, err, "an unresolvable agent FK must fail the insert")
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	assert.Equal(t, "23503", pgErr.Code, "the insert must fail on the foreign key violation")
 
 	// A missing row is reported as not found, not as a conflict.
 	_, err = store.UpdateTaskRunStatus(ctx, UpdateTaskRunStatusParams{
@@ -406,21 +466,6 @@ func seedAgent(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ws uuid.UU
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit(ctx))
 	return agentID
-}
-
-func seedTaskRun(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ws, stageRunID, agentID uuid.UUID) uuid.UUID {
-	t.Helper()
-	taskID := uuid.New()
-	tx, err := pool.Begin(ctx)
-	require.NoError(t, err)
-	_, err = tx.Exec(ctx, `SELECT set_config('app.current_workspace_id', $1, true)`, ws.String())
-	require.NoError(t, err)
-	_, err = tx.Exec(ctx, `
-		INSERT INTO task_runs (id, stage_run_id, workspace_id, name, agent_id)
-		VALUES ($1, $2, $3, 'task', $4)`, taskID, stageRunID, ws, agentID)
-	require.NoError(t, err)
-	require.NoError(t, tx.Commit(ctx))
-	return taskID
 }
 
 // startRunsPostgres starts a PostgreSQL container, applies migrations 0001,

@@ -40,8 +40,12 @@ type StageRunStore interface {
 	UpdateStageRunStatus(ctx context.Context, params UpdateStageRunStatusParams) (UpdateStageRunStatusResult, error)
 }
 
-// TaskRunStore persists task run statuses.
+// TaskRunStore persists task runs.
 type TaskRunStore interface {
+	// CreateTaskRun inserts a pending task run with the deterministic ID
+	// computed by RunWorkflow. A repeated call with the same ID returns the
+	// existing row with Created == false.
+	CreateTaskRun(ctx context.Context, params CreateTaskRunParams) (CreateTaskRunResult, error)
 	// UpdateTaskRunStatus performs the guarded task transition.
 	UpdateTaskRunStatus(ctx context.Context, params UpdateTaskRunStatusParams) (UpdateTaskRunStatusResult, error)
 }
@@ -137,6 +141,25 @@ type UpdateStageRunStatusParams struct {
 type UpdateStageRunStatusResult struct {
 	StageRun StageRun
 	Applied  bool
+}
+
+// CreateTaskRunParams is the input of CreateTaskRun. TaskRunID is the
+// deterministic UUID computed by RunWorkflow (task and rework formulas), so a
+// retried activity maps to the same row.
+type CreateTaskRunParams struct {
+	WorkspaceID uuid.UUID
+	TaskRunID   uuid.UUID
+	StageRunID  uuid.UUID
+	Name        string
+	// AgentID must reference an existing agents row (NOT NULL FK);
+	// CreateTaskRun does not resolve it and fails on an unknown agent.
+	AgentID uuid.UUID
+}
+
+// CreateTaskRunResult is the result of CreateTaskRun.
+type CreateTaskRunResult struct {
+	TaskRun TaskRun
+	Created bool
 }
 
 // UpdateTaskRunStatusParams is the input of the guarded task transition.
