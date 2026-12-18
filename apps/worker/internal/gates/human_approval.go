@@ -42,6 +42,22 @@ type ApprovalRequest struct {
 	DecidedAt   *time.Time     `json:"decided_at,omitempty"`
 }
 
+// ExpiredApproval is the result of an expiry attempt: whether the row
+// transitioned from pending to expired, plus the row snapshot needed to build
+// the approval_expired audit event. RunID and RiskLevel are copied verbatim
+// from the row: RunID is "" when the column is NULL and RiskLevel is "" when
+// the row was raised by RunWorkflow without a gate risk level.
+type ExpiredApproval struct {
+	Expired     bool   `json:"expired"`
+	ApprovalID  string `json:"approval_id,omitempty"`
+	WorkspaceID string `json:"workspace_id,omitempty"`
+	RunID       string `json:"run_id,omitempty"`
+	WorkflowID  string `json:"workflow_id,omitempty"`
+	GateName    string `json:"gate_name,omitempty"`
+	RequestedBy string `json:"requested_by,omitempty"`
+	RiskLevel   string `json:"risk_level,omitempty"`
+}
+
 // ApprovalStore is the persistence interface for approval requests.
 // The worker uses a Postgres implementation; the API uses a parallel
 // repository over the same `approvals` table.
@@ -54,8 +70,10 @@ type ApprovalStore interface {
 	List(ctx context.Context, workspaceID uuid.UUID, status *ApprovalStatus) ([]ApprovalRequest, error)
 	// Decide records a human decision.
 	Decide(ctx context.Context, id uuid.UUID, approved bool, decidedBy uuid.UUID, comment string) error
-	// Expire marks a pending request as expired (used by the workflow timer).
-	Expire(ctx context.Context, id uuid.UUID) error
+	// Expire marks a pending request as expired (used by the workflow timer)
+	// and reports whether this call performed the transition plus the row
+	// snapshot. Expired is false when the row was already decided or expired.
+	Expire(ctx context.Context, id uuid.UUID) (ExpiredApproval, error)
 }
 
 // ErrNotFound is returned when an approval request does not exist.
@@ -111,22 +129,41 @@ func (s *InMemoryStore) List(_ context.Context, workspaceID uuid.UUID, status *A
 	return out, nil
 }
 
-func (s *InMemoryStore) Expire(_ context.Context, id uuid.UUID) error {
+func (s *InMemoryStore) Expire(_ context.Context, id uuid.UUID) (ExpiredApproval, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	req, ok := s.items[id]
 	if !ok {
-		return ErrNotFound
+		return ExpiredApproval{}, ErrNotFound
 	}
 	if req.Status != ApprovalPending {
-		// A decision arrived before the timer fired: the decision wins.
-		return nil
+		// A decision or another expiry arrived before the timer fired: the
+		// first transition wins and this call is a no-op.
+		return ExpiredApproval{Expired: false}, nil
 	}
 	req.Status = ApprovalExpired
 	now := time.Now().UTC()
 	req.UpdatedAt = now
 	s.items[id] = req
-	return nil
+	return expiredApprovalSnapshot(req), nil
+}
+
+// expiredApprovalSnapshot builds the audit snapshot of an expired row.
+func expiredApprovalSnapshot(req ApprovalRequest) ExpiredApproval {
+	runID := ""
+	if req.RunID != nil {
+		runID = req.RunID.String()
+	}
+	return ExpiredApproval{
+		Expired:     true,
+		ApprovalID:  req.ID.String(),
+		WorkspaceID: req.WorkspaceID.String(),
+		RunID:       runID,
+		WorkflowID:  req.WorkflowID,
+		GateName:    req.GateName,
+		RequestedBy: req.RequestedBy.String(),
+		RiskLevel:   req.RiskLevel,
+	}
 }
 
 func (s *InMemoryStore) Decide(_ context.Context, id uuid.UUID, approved bool, decidedBy uuid.UUID, comment string) error {

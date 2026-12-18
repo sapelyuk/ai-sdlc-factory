@@ -115,9 +115,9 @@ func (s *GateSuite) SetupTest() {
 		return gateact.ApprovalPollOutput{Status: s.pollStatus, Reason: s.pollReason}, s.pollErr
 	}, tdactivity.RegisterOptions{Name: ApprovalPollActivityName})
 
-	s.env.RegisterActivityWithOptions(func(_ context.Context, _ gateact.ApprovalExpireInput) error {
+	s.env.RegisterActivityWithOptions(func(_ context.Context, _ gateact.ApprovalExpireInput) (gates.ExpiredApproval, error) {
 		s.expireCalls++
-		return nil
+		return gates.ExpiredApproval{}, nil
 	}, tdactivity.RegisterOptions{Name: ApprovalExpireActivityName})
 
 	s.env.RegisterActivityWithOptions(func(_ context.Context, in gateact.ApprovalDecideInput) error {

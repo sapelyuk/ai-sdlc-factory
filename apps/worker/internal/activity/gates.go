@@ -207,11 +207,12 @@ func NewApprovalExpireActivity(store gates.ApprovalStore) *ApprovalExpireActivit
 }
 
 // Execute marks the request expired (idempotent: already-expired or decided
-// requests are left untouched and return nil).
-func (a *ApprovalExpireActivity) Execute(ctx context.Context, input ApprovalExpireInput) error {
+// requests are left untouched and report Expired=false) and returns the row
+// snapshot so the workflow can emit the approval_expired audit event.
+func (a *ApprovalExpireActivity) Execute(ctx context.Context, input ApprovalExpireInput) (gates.ExpiredApproval, error) {
 	id, err := uuid.Parse(input.ApprovalID)
 	if err != nil {
-		return temporal.NewNonRetryableApplicationError(
+		return gates.ExpiredApproval{}, temporal.NewNonRetryableApplicationError(
 			"invalid approval ID", "InvalidInput", err)
 	}
 	return a.store.Expire(ctx, id)

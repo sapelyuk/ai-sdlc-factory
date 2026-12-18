@@ -411,7 +411,9 @@ func (s *RunWorkflowSuite) registerActivities() {
 	s.env.RegisterActivityWithOptions(func(_ context.Context, _ workeract.ApprovalPollInput) (workeract.ApprovalPollOutput, error) {
 		return workeract.ApprovalPollOutput{Status: string(gates.ApprovalApproved)}, nil
 	}, activity.RegisterOptions{Name: ApprovalPollActivityName})
-	s.env.RegisterActivityWithOptions(func(_ context.Context, _ workeract.ApprovalExpireInput) error { return nil }, activity.RegisterOptions{Name: ApprovalExpireActivityName})
+	s.env.RegisterActivityWithOptions(func(_ context.Context, _ workeract.ApprovalExpireInput) (gates.ExpiredApproval, error) {
+		return gates.ExpiredApproval{Expired: false}, nil
+	}, activity.RegisterOptions{Name: ApprovalExpireActivityName})
 	s.env.RegisterActivityWithOptions(func(_ context.Context, _ workeract.ApprovalDecideInput) error { return nil }, activity.RegisterOptions{Name: ApprovalDecideActivityName})
 	s.env.RegisterActivityWithOptions(func(_ context.Context, _ workeract.BudgetDailyCheckInput) (*workeract.BudgetDailyCheckOutput, error) {
 		s.dayCheckCalls++

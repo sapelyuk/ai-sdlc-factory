@@ -533,26 +533,63 @@ func TestStoreDecide_ExecError(t *testing.T) {
 }
 
 func TestStoreExpire_HappyPath(t *testing.T) {
-	id := uuid.New()
-	ws := uuid.New()
-	tx := &fakeTx{}
+	id, ws, runID, requester := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	tx := &fakeTx{queryRow: &mockScanner{values: []any{
+		id, ws, runID, "wf-1", "prod_approved", requester, "R3",
+	}}}
 	store := &PostgresStore{pool: &fakePool{tx: tx, row: &mockScanner{values: []any{ws}}}}
 
-	if err := store.Expire(context.Background(), id); err != nil {
+	out, err := store.Expire(context.Background(), id)
+	if err != nil {
 		t.Fatalf("Expire: %v", err)
 	}
 	if !tx.committed {
 		t.Error("Expire should commit the transaction")
 	}
+	want := ExpiredApproval{
+		Expired: true, ApprovalID: id.String(), WorkspaceID: ws.String(),
+		RunID: runID.String(), WorkflowID: "wf-1", GateName: "prod_approved",
+		RequestedBy: requester.String(), RiskLevel: "R3",
+	}
+	if out != want {
+		t.Errorf("Expire = %+v, want %+v", out, want)
+	}
+}
+
+func TestStoreExpire_NullRunIDAndEmptyRiskLevel(t *testing.T) {
+	id, ws, requester := uuid.New(), uuid.New(), uuid.New()
+	tx := &fakeTx{queryRow: &mockScanner{values: []any{
+		id, ws, nil, "", "prod_approved", requester, "",
+	}}}
+	store := &PostgresStore{pool: &fakePool{tx: tx, row: &mockScanner{values: []any{ws}}}}
+
+	out, err := store.Expire(context.Background(), id)
+	if err != nil {
+		t.Fatalf("Expire: %v", err)
+	}
+	if !out.Expired || out.RunID != "" || out.RiskLevel != "" {
+		t.Errorf("expected empty run_id/risk_level verbatim, got %+v", out)
+	}
+}
+
+func TestStoreExpire_NotPendingNoTransition(t *testing.T) {
+	tx := &fakeTx{queryRow: &mockScanner{err: pgx.ErrNoRows}}
+	store := &PostgresStore{pool: &fakePool{tx: tx, row: &mockScanner{values: []any{uuid.New()}}}}
+
+	out, err := store.Expire(context.Background(), uuid.New())
+	if err != nil || out.Expired {
+		t.Errorf("Expire(not pending) = (%+v, %v), want Expired=false", out, err)
+	}
+	if !tx.committed {
+		t.Error("Expire should commit even when no row transitioned")
+	}
 }
 
 func TestStoreExpire_QueryError(t *testing.T) {
-	id := uuid.New()
-	ws := uuid.New()
-	tx := &fakeTx{execErr: errors.New("read only")}
-	store := &PostgresStore{pool: &fakePool{tx: tx, row: &mockScanner{values: []any{ws}}}}
+	tx := &fakeTx{queryRow: &mockScanner{err: errors.New("read only")}}
+	store := &PostgresStore{pool: &fakePool{tx: tx, row: &mockScanner{values: []any{uuid.New()}}}}
 
-	if err := store.Expire(context.Background(), id); err == nil {
+	if _, err := store.Expire(context.Background(), uuid.New()); err == nil {
 		t.Fatal("expected Expire to fail")
 	}
 }
@@ -560,7 +597,7 @@ func TestStoreExpire_QueryError(t *testing.T) {
 func TestStoreExpire_WorkspaceLookupError(t *testing.T) {
 	store := &PostgresStore{pool: &fakePool{tx: &fakeTx{}, row: &mockScanner{err: errors.New("connection bad")}}}
 
-	err := store.Expire(context.Background(), uuid.New())
+	_, err := store.Expire(context.Background(), uuid.New())
 	if err == nil {
 		t.Fatal("expected a workspace lookup error")
 	}

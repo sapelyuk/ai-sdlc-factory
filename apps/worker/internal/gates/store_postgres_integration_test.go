@@ -97,12 +97,22 @@ func TestPostgresStoreCRUD(t *testing.T) {
 	// Expire a new request.
 	req3 := BuildApprovalRequest(ws, GateArchitectureApproved, author, 0, nil)
 	require.NoError(t, store.Create(ctx, req3))
-	require.NoError(t, store.Expire(ctx, req3.ID))
+	expired, err := store.Expire(ctx, req3.ID)
+	require.NoError(t, err)
+	require.True(t, expired.Expired)
+	require.Equal(t, req3.ID.String(), expired.ApprovalID)
+	require.Equal(t, ws.String(), expired.WorkspaceID)
+	require.Equal(t, "", expired.RunID)
+	require.Equal(t, GateArchitectureApproved, expired.GateName)
+	require.Equal(t, author.String(), expired.RequestedBy)
+	require.Equal(t, req3.RiskLevel, expired.RiskLevel)
 	got3, _ := store.Get(ctx, req3.ID)
 	require.Equal(t, ApprovalExpired, got3.Status)
 
-	// Idempotent expire.
-	require.NoError(t, store.Expire(ctx, req3.ID)) // no-op
+	// Idempotent expire: a repeated call reports no transition.
+	expiredAgain, err := store.Expire(ctx, req3.ID) // no-op
+	require.NoError(t, err)
+	require.False(t, expiredAgain.Expired)
 	got3, _ = store.Get(ctx, req3.ID)
 	require.Equal(t, ApprovalExpired, got3.Status)
 
@@ -169,7 +179,8 @@ func TestPostgresStoreNilPool(t *testing.T) {
 	require.Error(t, err)
 
 	require.Error(t, s.Decide(context.Background(), uuid.New(), true, uuid.New(), ""))
-	require.Error(t, s.Expire(context.Background(), uuid.New()))
+	_, err = s.Expire(context.Background(), uuid.New())
+	require.Error(t, err)
 }
 
 // TestApprovalSurvivesRunDeletion verifies that deleting a run does not cascade-delete

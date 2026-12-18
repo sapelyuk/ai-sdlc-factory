@@ -15,6 +15,7 @@ import (
 
 	workeractivity "github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/activity"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/audit"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/gates"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/runs"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/testutil"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/workflow"
@@ -222,7 +223,9 @@ func newCancellationEnv(t *testing.T, store runs.RunStore, contractJSON, createS
 	env.RegisterActivityWithOptions(func(_ context.Context, _ workeractivity.ApprovalCreateInput) (workeractivity.ApprovalCreateOutput, error) {
 		return workeractivity.ApprovalCreateOutput{ApprovalID: "approval-1"}, nil
 	}, activity.RegisterOptions{Name: workflow.ApprovalCreateActivityName})
-	env.RegisterActivityWithOptions(func(_ context.Context, _ workeractivity.ApprovalExpireInput) error { return nil }, activity.RegisterOptions{Name: workflow.ApprovalExpireActivityName})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ workeractivity.ApprovalExpireInput) (gates.ExpiredApproval, error) {
+		return gates.ExpiredApproval{Expired: false}, nil
+	}, activity.RegisterOptions{Name: workflow.ApprovalExpireActivityName})
 	env.RegisterActivityWithOptions(func(_ context.Context, _ workeractivity.ApprovalDecideInput) error { return nil }, activity.RegisterOptions{Name: workflow.ApprovalDecideActivityName})
 	env.RegisterActivityWithOptions(func(_ context.Context, _ audit.Event) error { return nil }, activity.RegisterOptions{Name: workflow.AuditRecordActivityName})
 

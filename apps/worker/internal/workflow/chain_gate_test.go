@@ -47,8 +47,8 @@ func (s *ChainGateSuite) registerGateActivities() {
 		return gateact.ApprovalPollOutput{Status: string(gates.ApprovalPending)}, nil
 	}, activity.RegisterOptions{Name: ApprovalPollActivityName})
 
-	s.env.RegisterActivityWithOptions(func(_ context.Context, _ gateact.ApprovalExpireInput) error {
-		return nil
+	s.env.RegisterActivityWithOptions(func(_ context.Context, _ gateact.ApprovalExpireInput) (gates.ExpiredApproval, error) {
+		return gates.ExpiredApproval{}, nil
 	}, activity.RegisterOptions{Name: ApprovalExpireActivityName})
 
 	s.env.RegisterActivityWithOptions(func(_ context.Context, _ gateact.ApprovalDecideInput) error {
