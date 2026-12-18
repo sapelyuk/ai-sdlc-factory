@@ -98,6 +98,9 @@ func TestParseRejectsMalformedContract(t *testing.T) {
 		"missing worker":      `{"version":"1.0","states":[{"id":"idea","label":"Idea"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
 		"empty worker":        `{"version":"1.0","states":[{"id":"idea","label":"Idea","worker":""}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
 		"unknown worker":      `{"version":"1.0","states":[{"id":"idea","label":"Idea","worker":"robot"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"run_workflow"}]}`,
+		"missing initiator":   `{"version":"1.0","states":[{"id":"idea","label":"Idea","worker":"agent"}],"transitions":[{"id":"3.1","from":"idea","to":"idea"}]}`,
+		"empty initiator":     `{"version":"1.0","states":[{"id":"idea","label":"Idea","worker":"agent"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":""}]}`,
+		"unknown initiator":   `{"version":"1.0","states":[{"id":"idea","label":"Idea","worker":"agent"}],"transitions":[{"id":"3.1","from":"idea","to":"idea","initiator":"timer"}]}`,
 	}
 	for name, payload := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -144,6 +147,41 @@ func TestWorkerAccessors(t *testing.T) {
 	var nilContract *Contract
 	if nilContract.Worker("idea") != "" || nilContract.IsAgentState("idea") {
 		t.Error("nil contract must report no worker")
+	}
+}
+
+// TestIsAPIForwardable pins the channel rule: the predicate keys off the
+// transition initiator, and only the scheduled transition (3.14) is not
+// API-forwardable.
+func TestIsAPIForwardable(t *testing.T) {
+	c := loadContract(t)
+	forwardable, timerOwned := 0, 0
+	for _, tr := range c.Transitions {
+		if IsAPIForwardable(tr) {
+			forwardable++
+			if tr.Initiator == InitiatorScheduled {
+				t.Errorf("transition %s has scheduled initiator but is API-forwardable", tr.ID)
+			}
+			continue
+		}
+		timerOwned++
+		if tr.ID != "3.14" || tr.Initiator != InitiatorScheduled {
+			t.Errorf("transition %s (%s -> %s, initiator %q) must be API-forwardable",
+				tr.ID, tr.From, tr.To, tr.Initiator)
+		}
+	}
+	if forwardable != 14 || timerOwned != 1 {
+		t.Errorf("API-forwardable = %d, timer-owned = %d, want 14 and 1", forwardable, timerOwned)
+	}
+	if IsAPIForwardable(Transition{Initiator: InitiatorScheduled}) {
+		t.Error("a scheduled transition must not be API-forwardable")
+	}
+	for _, initiator := range []string{
+		InitiatorRunWorkflow, InitiatorHumanApproval, InitiatorExternalEvidence,
+	} {
+		if !IsAPIForwardable(Transition{Initiator: initiator}) {
+			t.Errorf("initiator %q must stay API-forwardable", initiator)
+		}
 	}
 }
 
