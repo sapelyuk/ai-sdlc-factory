@@ -1010,8 +1010,9 @@ paths:
         `runs.RunID(workspace, idempotency_key)`, and passes it as
         `RunInput.RunID` to the workflow (defense-in-depth guard, PR #181).
         Requires operator role or higher.
-        Idempotent: replaying the same idempotency key returns the existing run
-        without overwriting the pinned snapshot.
+        Idempotency: the run id is deterministic, so a repeated idempotency key
+        returns 409 Conflict rather than the existing run and never overwrites
+        the pinned snapshot.
       requestBody:
         required: true
         content:
@@ -2365,11 +2366,28 @@ components:
           properties:
             specs_snapshot:
               type: object
-              additionalProperties: true
               nullable: true
+              additionalProperties: false
+              required: [team_version, process_version, role_versions]
               description: |
                 Pinned versions at run start (ADR-027 point 6). Immutable
                 after creation; null until the workflow writes it.
+              properties:
+                team_version:
+                  type: string
+                process_version:
+                  type: string
+                role_versions:
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [name, version]
+                    properties:
+                      name:
+                        type: string
+                      version:
+                        type: string
             pending_gate:
               nullable: true
               allOf:
