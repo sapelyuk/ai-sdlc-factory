@@ -9,6 +9,7 @@ import (
 	"go.temporal.io/sdk/activity"
 
 	gateact "github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/activity"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/audit"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/gates"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/handoff"
 	sdkaudit "github.com/sapelyuk/ai-sdlc-factory/packages/sdk-go/audit"
@@ -19,8 +20,9 @@ import (
 // (issue #20).
 type ChainGateSuite struct {
 	ChainSuite
-	checkOut gateact.GateCheckOutput
-	checkErr error
+	checkOut  gateact.GateCheckOutput
+	checkErr  error
+	expireOut gates.ExpiredApproval
 }
 
 func TestChainGateSuite(t *testing.T) {
@@ -31,6 +33,7 @@ func (s *ChainGateSuite) SetupTest() {
 	s.ChainSuite.SetupTest()
 	s.checkOut = gateact.GateCheckOutput{}
 	s.checkErr = nil
+	s.expireOut = gates.ExpiredApproval{}
 	s.registerGateActivities()
 }
 
@@ -48,7 +51,7 @@ func (s *ChainGateSuite) registerGateActivities() {
 	}, activity.RegisterOptions{Name: ApprovalPollActivityName})
 
 	s.env.RegisterActivityWithOptions(func(_ context.Context, _ gateact.ApprovalExpireInput) (gates.ExpiredApproval, error) {
-		return gates.ExpiredApproval{}, nil
+		return s.expireOut, nil
 	}, activity.RegisterOptions{Name: ApprovalExpireActivityName})
 
 	s.env.RegisterActivityWithOptions(func(_ context.Context, _ gateact.ApprovalDecideInput) error {
@@ -137,6 +140,38 @@ func (s *ChainGateSuite) TestHumanGatePendingBlocksOnDeadline() {
 	s.Error(err)
 	s.Contains(err.Error(), "gate \"prod_approved\" blocked the transition")
 	s.Equal(1, s.gateEvents())
+}
+
+// A ChainWorkflow-raised approval has run_id NULL: the fired deadline emits
+// approval_expired with run_id "" verbatim.
+func (s *ChainGateSuite) TestHumanGateDeadlineAuditChainRaisedRunIDEmpty() {
+	team := chainTeam(handoff.TopologyOrchestrated)
+	s.mockTaskRun(&TaskRunResult{Handoff: chainPkg("Done", "agent-pm"), TotalCostUSD: 0.01})
+	s.checkOut = gateact.GateCheckOutput{Pending: true, GateType: string(gates.GateTypeHumanApproval)}
+	s.expireOut = gates.ExpiredApproval{
+		Expired: true, ApprovalID: uuid.NewString(),
+		WorkspaceID: "22222222-2222-4222-8222-222222222222", RunID: "",
+		WorkflowID: "chain-deadline-1", GateName: gates.GateProdApproved,
+		RequestedBy: uuid.NewString(), RiskLevel: "R3",
+	}
+
+	in := s.chainInput(team, func(ci *ChainInput) {
+		ci.Gate = &GateSpec{Name: gates.GateProdApproved, TimeoutSeconds: 60}
+	})
+	s.env.ExecuteWorkflow(ChainWorkflow, in)
+	s.True(s.env.IsWorkflowCompleted())
+	s.Error(s.env.GetWorkflowError())
+
+	var events []audit.Event
+	for _, ev := range s.auditEvents.events {
+		if ev.Action == sdkaudit.ActionApprovalExpired {
+			events = append(events, ev)
+		}
+	}
+	s.Require().Len(events, 1)
+	s.Equal(sdkaudit.SystemActor("worker"), events[0].ActorID)
+	s.Equal("deadline", events[0].Details["trigger"])
+	s.Equal("", events[0].Details["run_id"])
 }
 
 // A gate activity failure is a workflow failure, never an implicit approval.

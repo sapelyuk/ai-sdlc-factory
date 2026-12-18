@@ -13,7 +13,9 @@ import (
 	"go.temporal.io/sdk/workflow"
 
 	gateact "github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/activity"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/audit"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/gates"
+	sdkaudit "github.com/sapelyuk/ai-sdlc-factory/packages/sdk-go/audit"
 )
 
 // gateRunner is a tiny workflow that executes WaitGate once so the test
@@ -67,9 +69,12 @@ type GateSuite struct {
 	pollErr     error
 	pollCalls   int
 	expireCalls int
+	expireOut   gates.ExpiredApproval
+	expireErr   error
 	decideCalls int
 	decideErr   error
 	decidedOK   *bool
+	auditEvents *mockAuditActivity
 }
 
 // nextApprovalID returns the ID the create activity should hand out. A test
@@ -96,9 +101,12 @@ func (s *GateSuite) SetupTest() {
 	s.pollErr = nil
 	s.pollCalls = 0
 	s.expireCalls = 0
+	s.expireOut = gates.ExpiredApproval{}
+	s.expireErr = nil
 	s.decideCalls = 0
 	s.decideErr = nil
 	s.decidedOK = nil
+	s.auditEvents = &mockAuditActivity{}
 
 	s.env.RegisterActivityWithOptions(func(_ context.Context, _ gateact.GateCheckInput) (gateact.GateCheckOutput, error) {
 		s.checkCalls++
@@ -117,8 +125,12 @@ func (s *GateSuite) SetupTest() {
 
 	s.env.RegisterActivityWithOptions(func(_ context.Context, _ gateact.ApprovalExpireInput) (gates.ExpiredApproval, error) {
 		s.expireCalls++
-		return gates.ExpiredApproval{}, nil
+		return s.expireOut, s.expireErr
 	}, tdactivity.RegisterOptions{Name: ApprovalExpireActivityName})
+
+	s.env.RegisterActivityWithOptions(s.auditEvents.Execute, tdactivity.RegisterOptions{
+		Name: AuditRecordActivityName,
+	})
 
 	s.env.RegisterActivityWithOptions(func(_ context.Context, in gateact.ApprovalDecideInput) error {
 		s.decideCalls++
@@ -206,7 +218,19 @@ func (s *GateSuite) TestHumanApprovalPollRejected() {
 	s.Equal("schema is wrong", out.Reason)
 }
 
-// A request already expired in the queue blocks the transition.
+// approvalExpiredEvents returns the approval_expired events recorded by the gate.
+func (s *GateSuite) approvalExpiredEvents() []audit.Event {
+	var out []audit.Event
+	for _, ev := range s.auditEvents.events {
+		if ev.Action == sdkaudit.ActionApprovalExpired {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// A request already expired in the queue blocks the transition. The poll
+// discovery path does not call Expire and must not emit approval_expired.
 func (s *GateSuite) TestHumanApprovalPollExpired() {
 	s.checkOut = gateact.GateCheckOutput{Pending: true, GateType: string(gates.GateTypeHumanApproval)}
 	s.pollStatus = string(gates.ApprovalExpired)
@@ -218,6 +242,8 @@ func (s *GateSuite) TestHumanApprovalPollExpired() {
 	})
 	s.NoError(err)
 	s.True(out.Timeout)
+	s.Equal(0, s.expireCalls)
+	s.Empty(s.approvalExpiredEvents(), "poll-discovery must not emit approval_expired")
 }
 
 // Nobody answers before the deadline: the workflow expires the request and
@@ -236,6 +262,92 @@ func (s *GateSuite) TestHumanApprovalDeadline() {
 	s.True(out.Timeout)
 	s.Equal(1, s.expireCalls)
 	s.Greater(s.pollCalls, 0)
+}
+
+// runDeadline drives WaitGate to a fired deadline and asserts the timeout
+// outcome.
+func (s *GateSuite) runDeadline(ws uuid.UUID, expireOut gates.ExpiredApproval, expireErr error) {
+	s.checkOut = gateact.GateCheckOutput{Pending: true, GateType: string(gates.GateTypeHumanApproval)}
+	s.pollStatus = string(gates.ApprovalPending)
+	s.expireOut, s.expireErr = expireOut, expireErr
+
+	out, err := s.run(WaitGateInput{WorkspaceID: ws, Name: gates.GateProdApproved, Timeout: 90 * time.Second})
+	s.NoError(err)
+	s.True(out.Timeout)
+}
+
+// A fired deadline that transitioned a pending row emits exactly one
+// approval_expired audit event with the worker actor and the deadline trigger.
+func (s *GateSuite) TestHumanApprovalDeadlineEmitsAudit() {
+	ws, requester, runID := uuid.New(), uuid.New(), uuid.New()
+	s.runDeadline(ws, gates.ExpiredApproval{
+		Expired: true, ApprovalID: s.createdID, WorkspaceID: ws.String(),
+		RunID: runID.String(), WorkflowID: "wf-approval-1", GateName: gates.GateProdApproved,
+		RequestedBy: requester.String(), RiskLevel: "R3",
+	}, nil)
+	s.Equal(1, s.expireCalls)
+
+	events := s.approvalExpiredEvents()
+	s.Require().Len(events, 1)
+	ev := events[0]
+	s.Equal(ws, ev.WorkspaceID)
+	s.Equal(sdkaudit.SystemActor("worker"), ev.ActorID)
+	s.Equal(sdkaudit.ActionApprovalExpired, ev.Action)
+	s.Equal("approval_expired:"+s.createdID, ev.IdempotencyKey)
+	s.Equal(s.createdID, ev.ResourceID)
+	// Exact details: no kill_idempotency_key / killed_by fields.
+	s.Equal(map[string]any{
+		"approval_id": s.createdID, "run_id": runID.String(), "workflow_id": "wf-approval-1",
+		"gate_name": gates.GateProdApproved, "requested_by": requester.String(), "risk_level": "R3",
+		"previous_status": "pending", "trigger": "deadline",
+	}, ev.Details)
+}
+
+// An expiry that did not transition a row emits no event: the API kill won the
+// race (or the row was already expired/decided), or the row is missing.
+func (s *GateSuite) TestHumanApprovalDeadlineNoAuditWithoutTransition() {
+	for _, tc := range []struct {
+		name string
+		out  gates.ExpiredApproval
+		err  error
+	}{
+		{"api-won-or-already-expired", gates.ExpiredApproval{Expired: false}, nil},
+		{"row-missing", gates.ExpiredApproval{}, gates.ErrNotFound},
+	} {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			s.runDeadline(uuid.New(), tc.out, tc.err)
+			// The activity retries the store error; the fired deadline still
+			// emits no event because no row transitioned.
+			s.Greater(s.expireCalls, 0)
+			s.Empty(s.approvalExpiredEvents())
+		})
+	}
+}
+
+// ChainWorkflow-raised approvals have run_id NULL and RunWorkflow-raised ones an
+// empty risk_level: both are copied verbatim, never fabricated as "R3".
+func (s *GateSuite) TestHumanApprovalDeadlineAuditEmptyFieldsVerbatim() {
+	s.Run("chain-raised-empty-run-id", func() {
+		s.SetupTest()
+		s.runDeadline(uuid.New(), gates.ExpiredApproval{
+			Expired: true, ApprovalID: s.createdID, RunID: "",
+			WorkflowID: "chain-wf-1", GateName: gates.GateProdApproved, RiskLevel: "R3",
+		}, nil)
+		events := s.approvalExpiredEvents()
+		s.Require().Len(events, 1)
+		s.Equal("", events[0].Details["run_id"])
+	})
+	s.Run("run-raised-empty-risk-level", func() {
+		s.SetupTest()
+		s.runDeadline(uuid.New(), gates.ExpiredApproval{
+			Expired: true, ApprovalID: s.createdID, RunID: uuid.NewString(),
+			WorkflowID: "run-wf-1", GateName: gates.GateProdApproved, RiskLevel: "",
+		}, nil)
+		events := s.approvalExpiredEvents()
+		s.Require().Len(events, 1)
+		s.Equal("", events[0].Details["risk_level"])
+	})
 }
 
 // A decision delivered as a Temporal signal resolves the wait immediately and
@@ -467,6 +579,59 @@ func (s *GateSuite) TestCreateErrorFailsWorkflow() {
 	})
 	s.True(s.env.IsWorkflowCompleted())
 	s.Error(s.env.GetWorkflowError())
+}
+
+// approvalExpiredRunner writes the approval_expired event twice through the
+// real AuditRecord activity, simulating a replayed/re-expired audit write.
+func approvalExpiredRunner(ctx workflow.Context, ws uuid.UUID, expired gates.ExpiredApproval) error {
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: time.Minute})
+	recordApprovalExpiredAudit(ctx, ws, expired)
+	recordApprovalExpiredAudit(ctx, ws, expired)
+	return nil
+}
+
+// Re-expiry of the same row reuses the fixed idempotency key and the audit
+// store dedupes it to a single record even though the write goes through the
+// history-backed AuditRecord activity.
+func TestApprovalExpiredAuditReplayDedupe(t *testing.T) {
+	logger := sdkaudit.NewLoggerWithStore(&sdkaudit.MemoryStore{})
+	ws, approvalID := uuid.New(), uuid.NewString()
+	expired := gates.ExpiredApproval{
+		Expired: true, ApprovalID: approvalID, WorkspaceID: ws.String(),
+		RunID: uuid.NewString(), WorkflowID: "wf-replay-1", GateName: gates.GateProdApproved,
+		RequestedBy: uuid.NewString(), RiskLevel: "R3",
+	}
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterActivityWithOptions(gateact.NewAuditActivity(logger).Execute, tdactivity.RegisterOptions{
+		Name: AuditRecordActivityName,
+	})
+	env.RegisterWorkflow(approvalExpiredRunner)
+	env.ExecuteWorkflow(approvalExpiredRunner, ws, expired)
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+
+	records, err := logger.Records(context.Background(), ws)
+	if err != nil {
+		t.Fatalf("records: %v", err)
+	}
+	var got []sdkaudit.Record
+	for _, rec := range records {
+		if rec.Action == sdkaudit.ActionApprovalExpired {
+			got = append(got, rec)
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("approval_expired records = %d, want 1", len(got))
+	}
+	if want := "approval_expired:" + approvalID; got[0].IdempotencyKey != want {
+		t.Errorf("idempotency key = %q, want %q", got[0].IdempotencyKey, want)
+	}
 }
 
 func TestGateOutcomePredicates(t *testing.T) {
