@@ -209,6 +209,14 @@ func newCancellationEnv(t *testing.T, store runs.RunStore, contractJSON, createS
 		}, nil
 	}, activity.RegisterOptions{Name: workflow.CreateStageRunActivityName})
 
+	env.RegisterActivityWithOptions(func(_ context.Context, in workeractivity.UpdateStageRunStatusInput) (workeractivity.UpdateStageRunStatusOutput, error) {
+		return workeractivity.UpdateStageRunStatusOutput{
+			StageRunID: in.StageRunID.String(),
+			Status:     in.To,
+			Applied:    true,
+		}, nil
+	}, activity.RegisterOptions{Name: workflow.UpdateStageRunStatusActivityName})
+
 	env.RegisterActivityWithOptions(func(_ context.Context, in workeractivity.UpdateRunStatusInput) (workeractivity.UpdateRunStatusOutput, error) {
 		return workeractivity.UpdateRunStatusOutput{RunID: in.RunID.String(), Status: in.To, Applied: true}, nil
 	}, activity.RegisterOptions{Name: workflow.UpdateRunStatusActivityName})
