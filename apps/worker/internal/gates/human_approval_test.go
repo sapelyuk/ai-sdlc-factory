@@ -82,31 +82,55 @@ func TestInMemoryStoreCRUD(t *testing.T) {
 
 func TestInMemoryStoreExpire(t *testing.T) {
 	store := NewInMemoryStore()
-	id := uuid.New()
-	req := ApprovalRequest{
-		ID:          id,
-		WorkspaceID: uuid.New(),
-		GateName:    "prod_approved",
-		Status:      ApprovalPending,
-	}
-	_ = store.Create(context.Background(), req)
+	id, ws, runID, requester := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	_ = store.Create(context.Background(), ApprovalRequest{
+		ID: id, WorkspaceID: ws, RunID: &runID, WorkflowID: "wf-expire",
+		GateName: "prod_approved", Status: ApprovalPending,
+		RequestedBy: requester, RiskLevel: "R3",
+	})
 
-	if err := store.Expire(context.Background(), id); err != nil {
+	expired, err := store.Expire(context.Background(), id)
+	if err != nil {
 		t.Fatal(err)
 	}
-	got, _ := store.Get(context.Background(), id)
-	if got.Status != ApprovalExpired {
+	want := ExpiredApproval{
+		Expired: true, ApprovalID: id.String(), WorkspaceID: ws.String(),
+		RunID: runID.String(), WorkflowID: "wf-expire", GateName: "prod_approved",
+		RequestedBy: requester.String(), RiskLevel: "R3",
+	}
+	if expired != want {
+		t.Errorf("Expire = %+v, want %+v", expired, want)
+	}
+	if got, _ := store.Get(context.Background(), id); got.Status != ApprovalExpired {
 		t.Errorf("expected expired, got %s", got.Status)
 	}
 
-	// Expire a decided request: it stays decided.
-	_ = store.Create(context.Background(), ApprovalRequest{ID: uuid.New(), WorkspaceID: uuid.New(), GateName: "x", Status: ApprovalPending})
-	if err := store.Expire(context.Background(), id); err != nil {
-		t.Fatal(err)
+	// A second expiry is a no-op and must not report a transition.
+	if again, err := store.Expire(context.Background(), id); err != nil || again.Expired {
+		t.Errorf("second expire = (%+v, %v), want Expired=false", again, err)
 	}
-	got, _ = store.Get(context.Background(), id)
-	if got.Status != ApprovalExpired {
-		t.Errorf("expected still expired, got %s", got.Status)
+
+	// A decided row: the decision wins, no transition.
+	decided := uuid.New()
+	_ = store.Create(context.Background(), ApprovalRequest{
+		ID: decided, WorkspaceID: ws, GateName: "x", Status: ApprovalPending,
+	})
+	_ = store.Decide(context.Background(), decided, true, uuid.New(), "ok")
+	if out, err := store.Expire(context.Background(), decided); err != nil || out.Expired {
+		t.Errorf("expire decided = (%+v, %v), want Expired=false", out, err)
+	}
+	if got, _ := store.Get(context.Background(), decided); got.Status != ApprovalApproved {
+		t.Errorf("decided row must stay approved, got %s", got.Status)
+	}
+
+	// NULL run_id and empty risk_level are copied verbatim.
+	bare := uuid.New()
+	_ = store.Create(context.Background(), ApprovalRequest{
+		ID: bare, WorkspaceID: ws, GateName: "x", Status: ApprovalPending,
+	})
+	if out, err := store.Expire(context.Background(), bare); err != nil ||
+		!out.Expired || out.RunID != "" || out.RiskLevel != "" {
+		t.Errorf("expire bare row = (%+v, %v), want empty run_id and risk_level", out, err)
 	}
 }
 
@@ -116,7 +140,7 @@ func TestInMemoryStoreNotFound(t *testing.T) {
 	if err != ErrNotFound {
 		t.Errorf("expected ErrNotFound, got %v", err)
 	}
-	if err := store.Expire(context.Background(), uuid.New()); err != ErrNotFound {
+	if _, err := store.Expire(context.Background(), uuid.New()); err != ErrNotFound {
 		t.Errorf("expected ErrNotFound, got %v", err)
 	}
 	if err := store.Decide(context.Background(), uuid.New(), true, uuid.New(), ""); err != ErrNotFound {
@@ -170,7 +194,7 @@ func TestHumanApprovalGateStates(t *testing.T) {
 	_ = store.Create(context.Background(), ApprovalRequest{
 		ID: id3, WorkspaceID: ws, GateName: "prod_approved", Status: ApprovalPending,
 	})
-	_ = store.Expire(context.Background(), id3)
+	_, _ = store.Expire(context.Background(), id3)
 	res, _ = g.Evaluate(context.Background(), Facts{EvidenceApprovalID: id3.String()})
 	if !res.TimeoutExpired {
 		t.Errorf("expected timeout, got %+v", res)

@@ -185,27 +185,65 @@ func (s *PostgresStore) Decide(
 
 // Expire closes a pending request that passed its deadline. The workflow timer
 // calls it so the owner sees, in the UI, that the request is no longer
-// actionable. A decided request is never overwritten.
-func (s *PostgresStore) Expire(ctx context.Context, id uuid.UUID) error {
+// actionable. A decided or already expired request is never overwritten.
+//
+// The conditional UPDATE ... RETURNING is the authoritative transition: it
+// returns the expired row snapshot when this call won the pending -> expired
+// race and no row when a decision or the API kill got there first.
+func (s *PostgresStore) Expire(ctx context.Context, id uuid.UUID) (ExpiredApproval, error) {
 	if s.pool == nil {
-		return errors.New("gates: postgres store requires a connection pool")
+		return ExpiredApproval{}, errors.New("gates: postgres store requires a connection pool")
 	}
 	workspaceID, err := s.workspaceOf(ctx, id)
 	if err != nil {
-		return err
+		return ExpiredApproval{}, err
 	}
 	now := time.Now().UTC()
+	var out ExpiredApproval
 	err = s.inTenant(ctx, workspaceID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
+		var (
+			approvalID  uuid.UUID
+			ws          uuid.UUID
+			runID       *uuid.UUID
+			workflowID  string
+			gateName    string
+			requestedBy uuid.UUID
+			riskLevel   string
+		)
+		err := tx.QueryRow(ctx, `
 			UPDATE approvals
 			SET status = 'expired', updated_at = $2
-			WHERE id = $1 AND status = 'pending'`, id, now)
-		return err
+			WHERE id = $1 AND status = 'pending'
+			RETURNING id, workspace_id, run_id, COALESCE(workflow_id, ''),
+			          gate_name, requested_by, risk_level`, id, now).
+			Scan(&approvalID, &ws, &runID, &workflowID, &gateName, &requestedBy, &riskLevel)
+		if errors.Is(err, pgx.ErrNoRows) {
+			out = ExpiredApproval{Expired: false}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		snapshotRunID := ""
+		if runID != nil {
+			snapshotRunID = runID.String()
+		}
+		out = ExpiredApproval{
+			Expired:     true,
+			ApprovalID:  approvalID.String(),
+			WorkspaceID: ws.String(),
+			RunID:       snapshotRunID,
+			WorkflowID:  workflowID,
+			GateName:    gateName,
+			RequestedBy: requestedBy.String(),
+			RiskLevel:   riskLevel,
+		}
+		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("gates: expire approval %s: %w", id, err)
+		return ExpiredApproval{}, fmt.Errorf("gates: expire approval %s: %w", id, err)
 	}
-	return nil
+	return out, nil
 }
 
 // workspaceOf reads the tenant of a request. The lookup runs outside RLS

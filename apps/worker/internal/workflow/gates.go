@@ -264,7 +264,7 @@ func WaitGate(ctx workflow.Context, in WaitGateInput) (GateOutcome, error) {
 
 		// Deadline expired.
 		if firedDeadline {
-			_ = expireApproval(ctx, in.WorkspaceID, created.ApprovalID)
+			_, _ = expireApproval(ctx, in.WorkspaceID, created.ApprovalID)
 			return GateOutcome{Timeout: true, Reason: "approval deadline exceeded", ApprovalID: created.ApprovalID}, nil
 		}
 
@@ -328,11 +328,13 @@ func pollApproval(ctx workflow.Context, workspaceID uuid.UUID, approvalID string
 	return out.Status, out.Reason, err
 }
 
-func expireApproval(ctx workflow.Context, workspaceID uuid.UUID, approvalID string) error {
-	return workflow.ExecuteActivity(ctx, ApprovalExpireActivityName, activity.ApprovalExpireInput{
+func expireApproval(ctx workflow.Context, workspaceID uuid.UUID, approvalID string) (gates.ExpiredApproval, error) {
+	var out gates.ExpiredApproval
+	err := workflow.ExecuteActivity(ctx, ApprovalExpireActivityName, activity.ApprovalExpireInput{
 		WorkspaceID: workspaceID,
 		ApprovalID:  approvalID,
-	}).Get(ctx, nil)
+	}).Get(ctx, &out)
+	return out, err
 }
 
 func decideApproval(ctx workflow.Context, workspaceID uuid.UUID, approvalID string, approved bool, decidedBy string, comment string) error {

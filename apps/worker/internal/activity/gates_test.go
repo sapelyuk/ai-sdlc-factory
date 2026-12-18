@@ -185,25 +185,46 @@ func TestApprovalPollActivityMissing(t *testing.T) {
 
 func TestApprovalExpireActivity(t *testing.T) {
 	store := gates.NewInMemoryStore()
-	id := uuid.New()
+	id, ws, requester := uuid.New(), uuid.New(), uuid.New()
 	_ = store.Create(context.Background(), gates.ApprovalRequest{
-		ID: id, WorkspaceID: uuid.New(), GateName: "x", Status: gates.ApprovalPending,
+		ID: id, WorkspaceID: ws, GateName: "prod_approved", Status: gates.ApprovalPending,
+		RequestedBy: requester, RiskLevel: "R3", WorkflowID: "wf-1",
 	})
 	a := NewApprovalExpireActivity(store)
-	if err := a.Execute(context.Background(), ApprovalExpireInput{ApprovalID: id.String()}); err != nil {
+	out, err := a.Execute(context.Background(), ApprovalExpireInput{ApprovalID: id.String()})
+	if err != nil {
 		t.Fatal(err)
 	}
-	got, _ := store.Get(context.Background(), id)
-	if got.Status != gates.ApprovalExpired {
+	want := gates.ExpiredApproval{
+		Expired: true, ApprovalID: id.String(), WorkspaceID: ws.String(),
+		GateName: "prod_approved", RequestedBy: requester.String(),
+		RiskLevel: "R3", WorkflowID: "wf-1",
+	}
+	if out != want {
+		t.Errorf("expire output = %+v, want %+v", out, want)
+	}
+	if got, _ := store.Get(context.Background(), id); got.Status != gates.ApprovalExpired {
 		t.Errorf("expected expired, got %s", got.Status)
+	}
+	// A repeated call is idempotent and reports no transition.
+	if out, err = a.Execute(context.Background(), ApprovalExpireInput{ApprovalID: id.String()}); err != nil || out.Expired {
+		t.Errorf("second call = (%+v, %v), want Expired=false", out, err)
 	}
 }
 
 func TestApprovalExpireActivityInvalidID(t *testing.T) {
 	a := NewApprovalExpireActivity(gates.NewInMemoryStore())
-	err := a.Execute(context.Background(), ApprovalExpireInput{ApprovalID: "bad"})
+	_, err := a.Execute(context.Background(), ApprovalExpireInput{ApprovalID: "bad"})
 	if err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestApprovalExpireActivityStoreError(t *testing.T) {
+	a := NewApprovalExpireActivity(&failingStore{err: errors.New("db down")})
+	_, err := a.Execute(context.Background(), ApprovalExpireInput{ApprovalID: uuid.New().String()})
+	if err == nil {
+		t.Fatal("expected store error to propagate")
 	}
 }
 
@@ -270,4 +291,6 @@ func (s *failingStore) List(context.Context, uuid.UUID, *gates.ApprovalStatus) (
 func (s *failingStore) Decide(context.Context, uuid.UUID, bool, uuid.UUID, string) error {
 	return s.err
 }
-func (s *failingStore) Expire(context.Context, uuid.UUID) error { return s.err }
+func (s *failingStore) Expire(context.Context, uuid.UUID) (gates.ExpiredApproval, error) {
+	return gates.ExpiredApproval{}, s.err
+}

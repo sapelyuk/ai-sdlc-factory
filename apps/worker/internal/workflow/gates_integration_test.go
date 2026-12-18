@@ -64,7 +64,8 @@ func TestHumanApprovalFullCycleWithPostgres(t *testing.T) {
 		{
 			name: "expired",
 			decide: func(id uuid.UUID) error {
-				return store.Expire(ctx, id)
+				_, err := store.Expire(ctx, id)
+				return err
 			},
 			wantTimeout: true,
 		},
@@ -93,7 +94,7 @@ func TestHumanApprovalFullCycleWithPostgres(t *testing.T) {
 					return gateact.NewApprovalPollActivity(store).Execute(c, in)
 				}, tdactivity.RegisterOptions{Name: workflow.ApprovalPollActivityName})
 			env.RegisterActivityWithOptions(
-				func(c context.Context, in gateact.ApprovalExpireInput) error {
+				func(c context.Context, in gateact.ApprovalExpireInput) (gates.ExpiredApproval, error) {
 					return gateact.NewApprovalExpireActivity(store).Execute(c, in)
 				}, tdactivity.RegisterOptions{Name: workflow.ApprovalExpireActivityName})
 			env.RegisterActivityWithOptions(
