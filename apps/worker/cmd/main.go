@@ -159,6 +159,9 @@ func main() {
 	w.RegisterActivityWithOptions(activity.NewUpdateStageRunStatusActivity(runStore).Execute, temporalactivity.RegisterOptions{
 		Name: wf.UpdateStageRunStatusActivityName,
 	})
+	w.RegisterActivityWithOptions(activity.NewCreateTaskRunActivity(runStore).Execute, temporalactivity.RegisterOptions{
+		Name: wf.CreateTaskRunActivityName,
+	})
 	w.RegisterActivityWithOptions(activity.NewUpdateTaskRunStatusActivity(runStore).Execute, temporalactivity.RegisterOptions{
 		Name: wf.UpdateTaskRunStatusActivityName,
 	})

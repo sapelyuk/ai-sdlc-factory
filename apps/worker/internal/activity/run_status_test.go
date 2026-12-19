@@ -82,15 +82,21 @@ func (s *fakeStageRunStore) UpdateStageRunStatus(_ context.Context, params runs.
 }
 
 type fakeTaskRunStore struct {
+	createResult runs.CreateTaskRunResult
+	createErr    error
 	updateResult runs.UpdateTaskRunStatusResult
 	updateErr    error
 
+	createCalls int
 	updateCalls int
+	lastCreate  runs.CreateTaskRunParams
 	lastUpdate  runs.UpdateTaskRunStatusParams
 }
 
-func (s *fakeTaskRunStore) CreateTaskRun(_ context.Context, _ runs.CreateTaskRunParams) (runs.CreateTaskRunResult, error) {
-	return runs.CreateTaskRunResult{}, nil
+func (s *fakeTaskRunStore) CreateTaskRun(_ context.Context, params runs.CreateTaskRunParams) (runs.CreateTaskRunResult, error) {
+	s.createCalls++
+	s.lastCreate = params
+	return s.createResult, s.createErr
 }
 
 func (s *fakeTaskRunStore) UpdateTaskRunStatus(_ context.Context, params runs.UpdateTaskRunStatusParams) (runs.UpdateTaskRunStatusResult, error) {
@@ -673,6 +679,104 @@ func TestUpdateStageRunStatusActivityMapsStoreErrors(t *testing.T) {
 	_, err = NewUpdateStageRunStatusActivity(store).Execute(context.Background(), UpdateStageRunStatusInput{
 		WorkspaceID: uuid.New(), StageRunID: uuid.New(), From: "pending", To: "running",
 	})
+	requireRetryable(t, err)
+}
+
+// ── CreateTaskRun ─────────────────────────────────────────────────
+
+func validCreateTaskRunInput() CreateTaskRunInput {
+	return CreateTaskRunInput{
+		WorkspaceID: uuid.New(),
+		TaskRunID:   uuid.New(),
+		StageRunID:  uuid.New(),
+		AgentID:     uuid.New(),
+		Name:        "implement",
+	}
+}
+
+func TestCreateTaskRunActivityCreatesAndReplays(t *testing.T) {
+	input := validCreateTaskRunInput()
+	store := &fakeTaskRunStore{createResult: runs.CreateTaskRunResult{
+		TaskRun: runs.TaskRun{ID: input.TaskRunID, Status: runs.TaskStatusPending},
+		Created: true,
+	}}
+
+	output, err := NewCreateTaskRunActivity(store).Execute(context.Background(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output.TaskRunID != input.TaskRunID.String() || output.Status != "pending" || !output.Created {
+		t.Fatalf("output = %+v", output)
+	}
+	if store.lastCreate.WorkspaceID != input.WorkspaceID ||
+		store.lastCreate.TaskRunID != input.TaskRunID ||
+		store.lastCreate.StageRunID != input.StageRunID ||
+		store.lastCreate.AgentID != input.AgentID ||
+		store.lastCreate.Name != input.Name {
+		t.Fatalf("create params = %+v", store.lastCreate)
+	}
+
+	// A retried create maps to the same deterministic ID: the store returns
+	// the existing row with Created=false instead of duplicating it.
+	store.createResult.Created = false
+	output, err = NewCreateTaskRunActivity(store).Execute(context.Background(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output.Created || output.TaskRunID != input.TaskRunID.String() {
+		t.Fatalf("retry output = %+v, want the same task run with Created=false", output)
+	}
+	if store.createCalls != 2 {
+		t.Fatalf("store calls = %d, want 2", store.createCalls)
+	}
+}
+
+func TestCreateTaskRunActivityRejectsInvalidInput(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*CreateTaskRunInput)
+	}{
+		{name: "workspace", mutate: func(in *CreateTaskRunInput) { in.WorkspaceID = uuid.Nil }},
+		{name: "task run", mutate: func(in *CreateTaskRunInput) { in.TaskRunID = uuid.Nil }},
+		{name: "stage run", mutate: func(in *CreateTaskRunInput) { in.StageRunID = uuid.Nil }},
+		{name: "agent", mutate: func(in *CreateTaskRunInput) { in.AgentID = uuid.Nil }},
+		{name: "blank name", mutate: func(in *CreateTaskRunInput) { in.Name = "  " }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			input := validCreateTaskRunInput()
+			test.mutate(&input)
+			store := &fakeTaskRunStore{createErr: errors.New("must not be called")}
+			_, err := NewCreateTaskRunActivity(store).Execute(context.Background(), input)
+			requireNonRetryable(t, err, "InvalidInput")
+			if store.createCalls != 0 {
+				t.Fatalf("store calls = %d, want 0", store.createCalls)
+			}
+		})
+	}
+}
+
+func TestCreateTaskRunActivityMapsStoreErrors(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		wantType string
+	}{
+		{name: "invalid params", err: runs.ErrInvalidParams, wantType: "InvalidInput"},
+		{name: "not found", err: runs.ErrNotFound, wantType: "NotFound"},
+		{name: "conflict", err: runs.ErrConflict, wantType: "StatusConflict"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store := &fakeTaskRunStore{createErr: test.err}
+			_, err := NewCreateTaskRunActivity(store).Execute(context.Background(), validCreateTaskRunInput())
+			requireNonRetryable(t, err, test.wantType)
+		})
+	}
+
+	// Transport/database failures stay retryable: a retry can converge.
+	store := &fakeTaskRunStore{createErr: errors.New("connection reset")}
+	_, err := NewCreateTaskRunActivity(store).Execute(context.Background(), validCreateTaskRunInput())
 	requireRetryable(t, err)
 }
 
