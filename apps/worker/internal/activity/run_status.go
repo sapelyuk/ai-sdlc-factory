@@ -425,6 +425,66 @@ func (a *UpdateStageRunStatusActivity) Execute(ctx context.Context, input Update
 	}, nil
 }
 
+// ── CreateTaskRun ─────────────────────────────────────────────────
+
+// CreateTaskRunInput creates one task run. TaskRunID is the deterministic
+// UUID computed by RunWorkflow (task and rework formulas), so a retried
+// activity maps to the same row. AgentID must reference an existing agents
+// row: the store does not resolve it and fails on an unknown agent.
+type CreateTaskRunInput struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	TaskRunID   uuid.UUID `json:"task_run_id"`
+	StageRunID  uuid.UUID `json:"stage_run_id"`
+	AgentID     uuid.UUID `json:"agent_id"`
+	Name        string    `json:"name"`
+}
+
+// CreateTaskRunOutput reports the persisted task run.
+type CreateTaskRunOutput struct {
+	TaskRunID string `json:"task_run_id"`
+	Status    string `json:"status"`
+	// Created is false when the deterministic task run ID already had a row.
+	Created bool `json:"created"`
+}
+
+// CreateTaskRunActivity inserts a pending task run.
+type CreateTaskRunActivity struct {
+	store runs.TaskRunStore
+}
+
+// NewCreateTaskRunActivity creates the activity.
+func NewCreateTaskRunActivity(store runs.TaskRunStore) *CreateTaskRunActivity {
+	return &CreateTaskRunActivity{store: store}
+}
+
+// Execute creates or returns the task run for the deterministic ID.
+func (a *CreateTaskRunActivity) Execute(ctx context.Context, input CreateTaskRunInput) (CreateTaskRunOutput, error) {
+	if input.WorkspaceID == uuid.Nil || input.TaskRunID == uuid.Nil ||
+		input.StageRunID == uuid.Nil || input.AgentID == uuid.Nil {
+		return CreateTaskRunOutput{}, invalidInput(
+			"workspace_id, task_run_id, stage_run_id and agent_id are required", nil)
+	}
+	if strings.TrimSpace(input.Name) == "" {
+		return CreateTaskRunOutput{}, invalidInput("name is required", nil)
+	}
+
+	result, err := a.store.CreateTaskRun(ctx, runs.CreateTaskRunParams{
+		WorkspaceID: input.WorkspaceID,
+		TaskRunID:   input.TaskRunID,
+		StageRunID:  input.StageRunID,
+		Name:        input.Name,
+		AgentID:     input.AgentID,
+	})
+	if err != nil {
+		return CreateTaskRunOutput{}, mapRunStoreError(err)
+	}
+	return CreateTaskRunOutput{
+		TaskRunID: result.TaskRun.ID.String(),
+		Status:    string(result.TaskRun.Status),
+		Created:   result.Created,
+	}, nil
+}
+
 // ── UpdateTaskRunStatus ───────────────────────────────────────────
 
 // UpdateTaskRunStatusInput performs one guarded task transition.

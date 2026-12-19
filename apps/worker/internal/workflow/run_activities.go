@@ -24,6 +24,10 @@ const (
 	// UpdateStageRunStatusActivityName persists a guarded stage transition.
 	UpdateStageRunStatusActivityName = "UpdateStageRunStatus"
 
+	// CreateTaskRunActivityName creates or returns a pending task run with
+	// the deterministic ID computed by RunWorkflow.
+	CreateTaskRunActivityName = "CreateTaskRun"
+
 	// UpdateTaskRunStatusActivityName persists a guarded task transition.
 	UpdateTaskRunStatusActivityName = "UpdateTaskRunStatus"
 
