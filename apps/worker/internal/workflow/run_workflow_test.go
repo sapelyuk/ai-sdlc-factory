@@ -95,7 +95,11 @@ type RunWorkflowSuite struct {
 	stageStatuses            map[string]string
 	stageRunIDSet            map[string]bool
 	stageStatusCreatedBefore []bool
-	outcomeCalls             []workeract.UpdateRunOutcomeInput
+	// Task run lifecycle (#212 Part 5): the fake task_runs store the child
+	// TaskRunWorkflow writes through when realChild is set. The fake models the
+	// store guard exactly like the stage fake above.
+	taskStore    *fakeTaskRunStore
+	outcomeCalls []workeract.UpdateRunOutcomeInput
 	// Outcome write control (#190): outcomeApplied models the store guard
 	// (false = the run is already closed, Applied == false), outcomeStored is
 	// the terminal outcome the guard reports back, and the failure knob
@@ -265,6 +269,7 @@ func (s *RunWorkflowSuite) resetEnv() {
 	s.stageStatuses = map[string]string{}
 	s.stageRunIDSet = map[string]bool{}
 	s.stageStatusCreatedBefore = nil
+	s.taskStore = newFakeTaskRunStore()
 	s.outcomeCalls = nil
 	s.outcomeApplied = true
 	s.outcomeStored = ""
@@ -411,6 +416,15 @@ func (s *RunWorkflowSuite) registerActivities() {
 			Applied:    true,
 		}, nil
 	}, activity.RegisterOptions{Name: UpdateStageRunStatusActivityName})
+
+	// Task run lifecycle (#212 Part 5): the child TaskRunWorkflow is the writer
+	// of the task_runs row of its own execution.
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.CreateTaskRunInput) (workeract.CreateTaskRunOutput, error) {
+		return s.taskStore.create(context.Background(), in)
+	}, activity.RegisterOptions{Name: CreateTaskRunActivityName})
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.UpdateTaskRunStatusInput) (workeract.UpdateTaskRunStatusOutput, error) {
+		return s.taskStore.update(context.Background(), in)
+	}, activity.RegisterOptions{Name: UpdateTaskRunStatusActivityName})
 
 	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.UpdateRunStatusInput) (workeract.UpdateRunStatusOutput, error) {
 		if s.updateHardErr != nil {
@@ -2249,4 +2263,241 @@ func TestStageTerminalStatus(t *testing.T) {
 	if got := stageTerminalStatus(contract, "requirements_review", false); got != runs.StageStatusRejected {
 		t.Errorf("rejected human gate terminal status = %q, want rejected", got)
 	}
+}
+
+// ── Task run lifecycle wiring (#212 Part 5) ────────────────────────
+
+// taskRunLifecycleAgent is the agent UUID of the task lifecycle tests: the
+// child creates its task_runs row only when every identifier resolves.
+var taskRunLifecycleAgent = uuid.MustParse("33333333-3333-4333-8333-333333333333")
+
+// taskRunLifecycleInput drives RunWorkflow with a REAL TaskRunWorkflow child and
+// a resolvable agent, so the child writes its own task_runs row.
+func (s *RunWorkflowSuite) taskRunLifecycleInput(key string) RunInput {
+	return RunInput{
+		WorkspaceID:       outcomeWorkspace,
+		IdempotencyKey:    key,
+		Name:              "task lifecycle",
+		AgentID:           taskRunLifecycleAgent.String(),
+		DefaultMaxCostUSD: 3.0,
+		DefaultMaxSteps:   60,
+	}
+}
+
+// registerSuccessfulAgentStep scripts the AgentStep activity of the real child:
+// every step returns a package, so each child completes on its first step.
+func (s *RunWorkflowSuite) registerSuccessfulAgentStep() {
+	s.env.RegisterActivityWithOptions(func(_ context.Context, _ agent.StepInput) (*agent.StepResult, error) {
+		return &agent.StepResult{
+			Usage: client.LLMUsage{TotalCostUSD: 0.01},
+			Handoff: &handoff.HandoffPackage{
+				Goal:                 "done",
+				ContextRefs:          []string{"sem://p/1"},
+				AcceptanceCriteria:   []string{"ok"},
+				ExpectedOutputSchema: json.RawMessage(`{"type":"object"}`),
+			},
+		}, nil
+	}, activity.RegisterOptions{Name: AgentStepActivityName})
+}
+
+// taskRunIDOf applies the deterministic task formula of runAgentChild.
+func taskRunIDOf(runID uuid.UUID, state string) uuid.UUID {
+	return uuid.NewSHA1(uuid.NameSpaceURL,
+		[]byte(fmt.Sprintf("ai-sdlc-factory:task:%s:%s", runID, state)))
+}
+
+// reworkTaskRunIDOf applies the deterministic rework formula of returnToSender.
+func reworkTaskRunIDOf(runID uuid.UUID, state string, sequence int64) uuid.UUID {
+	return uuid.NewSHA1(uuid.NameSpaceURL,
+		[]byte(fmt.Sprintf("ai-sdlc-factory:rework:%s:%s:%d", runID, state, sequence)))
+}
+
+// taskUpdatesByID groups the recorded task status writes by task run id.
+func (s *RunWorkflowSuite) taskUpdatesByID() map[string][]workeract.UpdateTaskRunStatusInput {
+	byID := map[string][]workeract.UpdateTaskRunStatusInput{}
+	for _, in := range s.taskStore.updated {
+		id := in.TaskRunID.String()
+		byID[id] = append(byID[id], in)
+	}
+	return byID
+}
+
+// TestTaskRunLifecycle_AgentStatesCreateAndCloseCompleted pins the wiring of
+// #212 Part 5 at the RunWorkflow boundary: every agent state spawns a child
+// that creates its own task_runs row with the deterministic TaskRunID, bound to
+// the stage run of the state it executes, and closes it completed.
+func (s *RunWorkflowSuite) TestTaskRunLifecycle_AgentStatesCreateAndCloseCompleted() {
+	key := "task-lifecycle-agent-1"
+	s.realChild = true
+	s.registerSuccessfulAgentStep()
+
+	result, err := s.runWorkflow(s.taskRunLifecycleInput(key))
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal("design", result.Status)
+
+	runID := runs.RunID(outcomeWorkspace, key)
+	// idea, research and requirements are agent states; requirements_review is
+	// human, so exactly three children run and create three rows.
+	states := []string{"idea", "research", "requirements"}
+	s.Require().Len(s.taskStore.created, len(states))
+
+	byID := s.taskUpdatesByID()
+	for i, state := range states {
+		create := s.taskStore.created[i]
+		wantTaskID := taskRunIDOf(runID, state)
+		stageKey := fmt.Sprintf("%s:%s:%d", runID, state, 1)
+		s.Require().NotEmpty(s.stageRunIDs[stageKey], "stage run for %s must be created", state)
+
+		s.Equal(outcomeWorkspace, create.WorkspaceID)
+		s.Equalf(wantTaskID, create.TaskRunID,
+			"the %s child must use the deterministic task formula", state)
+		s.Equal(s.stageRunIDs[stageKey], create.StageRunID.String(),
+			"the %s task row must be bound to the stage run of its state", state)
+		s.Equal(taskRunLifecycleAgent, create.AgentID,
+			"the task row must carry the agent resolved from the run input")
+
+		updates := byID[wantTaskID.String()]
+		s.Require().Lenf(updates, 2, "the %s task row gets one running and one terminal write", state)
+		s.Equal(string(runs.TaskStatusPending), updates[0].From)
+		s.Equal(string(runs.TaskStatusRunning), updates[0].To)
+		s.Equal(string(runs.TaskStatusRunning), updates[1].From)
+		s.Equal(string(runs.TaskStatusCompleted), updates[1].To)
+		s.Equal(string(runs.TaskStatusCompleted),
+			s.taskStore.status(wantTaskID), "the %s task row must end completed", state)
+	}
+	// No status is written for a row that does not exist.
+	for i, saw := range s.taskStore.updateSawRow {
+		s.Truef(saw, "task status update %d must target an already-created row", i)
+	}
+}
+
+// TestTaskRunLifecycle_ReworkChildOwnRow pins the rework branch: a rejected
+// review starts a rework child that gets its OWN deterministic row (the rework
+// formula), bound to the stage run of the review that rejected the work, and
+// closes it completed.
+func (s *RunWorkflowSuite) TestTaskRunLifecycle_ReworkChildOwnRow() {
+	key := "task-lifecycle-rework-1"
+	gateCalls := 0
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.GateCheckInput) (workeract.GateCheckOutput, error) {
+		if in.GateName == "requirements_approved" {
+			gateCalls++
+			if gateCalls == 1 {
+				return workeract.GateCheckOutput{
+					Approved: false,
+					GateType: string(gates.GateTypeAuto),
+					Reason:   "needs rework",
+				}, nil
+			}
+		}
+		return workeract.GateCheckOutput{Approved: true, GateType: string(gates.GateTypeAuto)}, nil
+	}, activity.RegisterOptions{Name: GateCheckActivityName})
+	s.realChild = true
+	s.registerSuccessfulAgentStep()
+
+	result, err := s.runWorkflow(s.taskRunLifecycleInput(key))
+	s.NoError(err)
+	s.Require().NotNil(result)
+	s.Equal("design", result.Status)
+
+	runID := runs.RunID(outcomeWorkspace, key)
+	reviewStageID := s.stageRunIDs[fmt.Sprintf("%s:%s:%d", runID, "requirements_review", 1)]
+	s.Require().NotEmpty(reviewStageID, "requirements_review stage row must be created")
+
+	// idea, research, requirements and the rework child of requirements.
+	s.Require().Len(s.taskStore.created, 4)
+	rework := s.taskStore.created[3]
+	// The sequence is incremented before every attempt, including the rejected
+	// gate pass, so the rework child of the first rejection carries 4.
+	wantReworkID := reworkTaskRunIDOf(runID, "requirements", 4)
+	s.Equal(wantReworkID, rework.TaskRunID,
+		"the rework child must use the deterministic rework formula")
+	s.Equal(reviewStageID, rework.StageRunID.String(),
+		"the rework task row must be bound to the rejecting review stage run")
+	s.NotEqual(taskRunIDOf(runID, "requirements"), rework.TaskRunID,
+		"the rework row must be distinct from the producer state row")
+
+	updates := s.taskUpdatesByID()[wantReworkID.String()]
+	s.Require().Len(updates, 2)
+	s.Equal(string(runs.TaskStatusPending), updates[0].From)
+	s.Equal(string(runs.TaskStatusRunning), updates[0].To)
+	s.Equal(string(runs.TaskStatusCompleted), updates[1].To)
+	s.Equal(string(runs.TaskStatusCompleted), s.taskStore.status(wantReworkID))
+}
+
+// TestTaskRunLifecycle_HumanStatesCreateNoRows pins that a human state spawns no
+// child and therefore writes no task_runs row: the rows of a run are exactly
+// the rows of its agent states.
+func (s *RunWorkflowSuite) TestTaskRunLifecycle_HumanStatesCreateNoRows() {
+	key := "task-lifecycle-human-1"
+	s.realChild = true
+	s.registerSuccessfulAgentStep()
+
+	result, err := s.runWorkflow(s.taskRunLifecycleInput(key))
+	s.NoError(err)
+	s.Require().NotNil(result)
+
+	runID := runs.RunID(outcomeWorkspace, key)
+	reviewStageID := s.stageRunIDs[fmt.Sprintf("%s:%s:%d", runID, "requirements_review", 1)]
+	s.Require().NotEmpty(reviewStageID, "the human state must still own a stage row")
+
+	agentStates := []string{"idea", "research", "requirements"}
+	s.Require().Len(s.taskStore.created, len(agentStates))
+	for _, create := range s.taskStore.created {
+		s.NotEqual(reviewStageID, create.StageRunID.String(),
+			"a human state must not own a task_runs row")
+	}
+}
+
+// TestTaskRunLifecycle_StageRunIDPropagation pins the RunWorkflow → child
+// wiring of the stage run id: every child (agent state and rework alike)
+// receives the stage run it belongs to, so the task row it creates is bound to
+// the right stage.
+func (s *RunWorkflowSuite) TestTaskRunLifecycle_StageRunIDPropagation() {
+	key := "task-lifecycle-propagation-1"
+	gateCalls := 0
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.GateCheckInput) (workeract.GateCheckOutput, error) {
+		if in.GateName == "requirements_approved" {
+			gateCalls++
+			if gateCalls == 1 {
+				return workeract.GateCheckOutput{
+					Approved: false,
+					GateType: string(gates.GateTypeAuto),
+					Reason:   "needs rework",
+				}, nil
+			}
+		}
+		return workeract.GateCheckOutput{Approved: true, GateType: string(gates.GateTypeAuto)}, nil
+	}, activity.RegisterOptions{Name: GateCheckActivityName})
+
+	_, err := s.runWorkflow(RunInput{
+		WorkspaceID:    outcomeWorkspace,
+		IdempotencyKey: key,
+		Name:           "task lifecycle propagation",
+	})
+	s.NoError(err)
+
+	runID := runs.RunID(outcomeWorkspace, key)
+	reviewStageID := s.stageRunIDs[fmt.Sprintf("%s:%s:%d", runID, "requirements_review", 1)]
+	s.Require().NotEmpty(reviewStageID)
+
+	// idea, research, requirements (agent states) and the rework child.
+	s.Require().Len(s.childInputs, 4)
+	var bound []string
+	for _, in := range s.childInputs {
+		s.NotEmpty(in.StageRunID, "every child must receive the stage run it belongs to")
+		s.Truef(s.stageRunIDSet[in.StageRunID],
+			"stage_run_id %q must be a stage row created by RunWorkflow", in.StageRunID)
+		bound = append(bound, in.StageRunID)
+		if len(in.IncomingFeedback) > 0 {
+			s.Equal(reviewStageID, in.StageRunID,
+				"the rework child must be bound to the rejecting review stage run")
+		}
+	}
+	s.Equal([]string{
+		s.stageRunIDs[fmt.Sprintf("%s:%s:%d", runID, "idea", 1)],
+		s.stageRunIDs[fmt.Sprintf("%s:%s:%d", runID, "research", 1)],
+		s.stageRunIDs[fmt.Sprintf("%s:%s:%d", runID, "requirements", 1)],
+		reviewStageID,
+	}, bound, "children must be bound to the stage run of the state they execute")
 }
