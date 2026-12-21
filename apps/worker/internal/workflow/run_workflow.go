@@ -448,7 +448,7 @@ stateLoop:
 					resolveActor(t, input), outcome.Reason, sequence)
 				if outcome.Rejected && t.Error.Escalation == statemachine.EscalationNone {
 					if err := returnToSender(ctx, input, runID, current, contract,
-						outcome.Reason, sequence, &budget); err != nil {
+						outcome.Reason, sequence, stageRunID, &budget); err != nil {
 						return nil, fmt.Errorf("run: return to sender %s: %w", current, err)
 					}
 				}
@@ -626,8 +626,9 @@ func runAgentChild(
 	})
 	// A kill propagates to this child through the context scope (not
 	// ParentClosePolicy). RunWorkflow writes the stage_runs lifecycle around
-	// this child; task_runs rows are not created by production code — tracked
-	// in #212 until the task status writers are wired.
+	// this child; the child writes its own task_runs row, bound to the stage
+	// run of the state it executes (#212 Part 5). Closing that row on a kill is
+	// tracked in #212 Part 6.
 	// Only the task-level pair is forwarded: the run/day limits of RunInput
 	// stay aggregate-only, so a child must never see the run budget as its own
 	// per-task override. The task-level pair is defined by SYSTEM_DESIGN.md §7
@@ -639,6 +640,7 @@ func runAgentChild(
 		TaskRunID:         taskRunID.String(),
 		WorkspaceID:       input.WorkspaceID,
 		RunID:             runID.String(),
+		StageRunID:        stageRunID.String(),
 		AgentID:           input.AgentID,
 		Profile:           input.Profile,
 		ProjectID:         input.ProjectID,
@@ -747,6 +749,7 @@ func returnToSender(
 	contract *statemachine.Contract,
 	reason string,
 	sequence int64,
+	stageRunID uuid.UUID,
 	budget *runBudget,
 ) error {
 	producer, ok := producerState(contract, reviewState)
@@ -772,8 +775,9 @@ func returnToSender(
 	})
 	// A kill propagates to this rework child through the context scope (not
 	// ParentClosePolicy). RunWorkflow writes the stage_runs lifecycle around
-	// this child; task_runs rows are not created by production code — tracked
-	// in #212 until the task status writers are wired.
+	// this child; the child writes its own task_runs row, bound to the stage
+	// run of the review that rejected the work (#212 Part 5). Closing that row
+	// on a kill is tracked in #212 Part 6.
 	// Same rule as runAgentChild: only the task-level pair is forwarded, the
 	// run/day limits stay aggregate-only. The task-level pair is defined by
 	// SYSTEM_DESIGN.md §7 (max_cost_usd / max_steps, task level) and
@@ -784,6 +788,7 @@ func returnToSender(
 		TaskRunID:         taskRunID.String(),
 		WorkspaceID:       input.WorkspaceID,
 		RunID:             runID.String(),
+		StageRunID:        stageRunID.String(),
 		AgentID:           input.AgentID,
 		Profile:           input.Profile,
 		ProjectID:         input.ProjectID,

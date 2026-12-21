@@ -3,16 +3,19 @@ package workflow
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
 	"github.com/google/uuid"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/activity"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/agent"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/audit"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/client"
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/handoff"
+	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/runs"
 	sdkaudit "github.com/sapelyuk/ai-sdlc-factory/packages/sdk-go/audit"
 )
 
@@ -30,6 +33,12 @@ type TaskRunInput struct {
 	TaskID string `json:"task_id,omitempty"`
 	// AgentID is the agent executing the task (LLM attribution).
 	AgentID string `json:"agent_id,omitempty"`
+	// StageRunID is the stage_runs row this task belongs to. RunWorkflow
+	// propagates it at both launch sites (agent states and rework children).
+	// The task_runs row is created only when it resolves to a UUID: a missing
+	// or non-UUID value skips the create instead of inventing a foreign key
+	// (issue #212 Part 5).
+	StageRunID string `json:"stage_run_id,omitempty"`
 	// Profile is the LLM capability profile to use.
 	Profile string `json:"profile"`
 	// ProjectID is the semantic-layer project scope (optional).
@@ -82,7 +91,12 @@ type TaskRunResult struct {
 // TaskRunWorkflow runs a full ReAct agent loop for one task.
 // It loops over AgentStep activities until a valid handoff is produced
 // or the budget is exhausted.
-func TaskRunWorkflow(ctx workflow.Context, input TaskRunInput) (*TaskRunResult, error) {
+//
+// It is also the writer of the task_runs lifecycle of this execution
+// (issue #212 Part 5): the row is created at start and closed terminal on
+// every non-canceled exit path of the run. See startTaskRun and finishTaskRun
+// for the guard contract.
+func TaskRunWorkflow(ctx workflow.Context, input TaskRunInput) (result *TaskRunResult, err error) {
 	ao := workflow.ActivityOptions{
 		StartToCloseTimeout: 10 * time.Minute,
 		RetryPolicy: &temporal.RetryPolicy{
@@ -121,6 +135,45 @@ func TaskRunWorkflow(ctx workflow.Context, input TaskRunInput) (*TaskRunResult, 
 	}
 
 	actor := audit.ActorForRun(input.AgentID)
+
+	// ── task_runs lifecycle (issue #212 Part 5) ───────────────────────
+	// The row is created here, before any agent work starts, and closed on
+	// every exit path of the run. A run whose identifiers cannot be resolved
+	// writes nothing and continues (see startTaskRun).
+	taskRunRowID, err := startTaskRun(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+	// The terminal write is deferred so no exit path can leave the row
+	// running: 'completed' only when the workflow returns a result, 'failed'
+	// when it returns an error (task-level budget abort, step failure, ...) or
+	// unwinds without one: a panic leaves err == nil and result == nil, which
+	// must never close the row completed. A kill cancels the workflow context:
+	// the row is left untouched there, the cancellation cleanup is a separate
+	// concern (#212 Part 6).
+	defer func() {
+		if isWorkflowCanceled(ctx) {
+			return
+		}
+		to := runs.TaskStatusCompleted
+		if err != nil || result == nil {
+			to = runs.TaskStatusFailed
+		}
+		ferr := finishTaskRun(ctx, input.WorkspaceID, taskRunRowID, to)
+		if ferr == nil {
+			return
+		}
+		if err != nil {
+			// The run already failed: keep the original error visible instead
+			// of masking it with the status write failure.
+			workflow.GetLogger(ctx).Error("task run status write failed",
+				"task_run_id", taskRunRowID,
+				"status", string(to),
+				"error", ferr)
+			return
+		}
+		err = fmt.Errorf("task run: running -> %s: %w", to, ferr)
+	}()
 
 	// Audit events are small writes; they get their own budget and must never
 	// stall the run, so a failure is logged and the loop continues.
@@ -412,6 +465,124 @@ func TaskRunWorkflow(ctx workflow.Context, input TaskRunInput) (*TaskRunResult, 
 
 	return nil, fmt.Errorf("workflow: max steps %d reached without handoff", maxSteps)
 }
+
+// ── Task run status lifecycle (issue #212 Part 5) ──────────────────
+
+// startTaskRun creates the task_runs row of this execution and moves it from
+// pending to running, so the row exists before the first agent step and is
+// never running without a row.
+//
+// The row is created only when all three identifiers resolve to UUIDs:
+// TaskRunID (the deterministic value RunWorkflow computed), StageRunID
+// (propagated from the parent stage) and AgentID. Anything else — an empty
+// value, a non-UUID label such as "agent-dev", or a Nil UUID — skips the
+// create: the workflow logs it at info and continues, because a fabricated
+// foreign key is worse than a missing row.
+//
+// Once the identifiers resolve, a store rejection is propagated: an unknown
+// agent or a missing stage run is a real invariant violation and fails the
+// workflow, the same philosophy as the stage guard contract (#212 Part 2).
+func startTaskRun(ctx workflow.Context, input TaskRunInput) (uuid.UUID, error) {
+	taskRunID, taskErr := uuid.Parse(input.TaskRunID)
+	stageRunID, stageErr := uuid.Parse(input.StageRunID)
+	agentID, agentErr := uuid.Parse(input.AgentID)
+	if taskErr != nil || stageErr != nil || agentErr != nil ||
+		taskRunID == uuid.Nil || stageRunID == uuid.Nil || agentID == uuid.Nil {
+		workflow.GetLogger(ctx).Info("task run row not created",
+			"task_run_id", input.TaskRunID,
+			"stage_run_id", input.StageRunID,
+			"agent_id", input.AgentID,
+			"reason", "task_run_id, stage_run_id and agent_id must be UUIDs")
+		return uuid.Nil, nil
+	}
+
+	var out activity.CreateTaskRunOutput
+	if err := workflow.ExecuteActivity(ctx, CreateTaskRunActivityName,
+		activity.CreateTaskRunInput{
+			WorkspaceID: input.WorkspaceID,
+			TaskRunID:   taskRunID,
+			StageRunID:  stageRunID,
+			AgentID:     agentID,
+			Name:        taskRunName(input),
+		}).Get(ctx, &out); err != nil {
+		return uuid.Nil, fmt.Errorf("task run: create: %w", err)
+	}
+
+	if err := updateTaskRunStatus(ctx, input.WorkspaceID, taskRunID,
+		runs.TaskStatusPending, runs.TaskStatusRunning); err != nil {
+		return uuid.Nil, fmt.Errorf("task run: pending -> running: %w", err)
+	}
+	return taskRunID, nil
+}
+
+// finishTaskRun closes the task_runs row of this execution with the terminal
+// status. It is a no-op when the row was not created (startTaskRun skipped
+// it), so an unattributed run never writes a status.
+func finishTaskRun(ctx workflow.Context, workspaceID, taskRunID uuid.UUID, to runs.TaskStatus) error {
+	if taskRunID == uuid.Nil {
+		return nil
+	}
+	return updateTaskRunStatus(ctx, workspaceID, taskRunID, runs.TaskStatusRunning, to)
+}
+
+// updateTaskRunStatus invokes UpdateTaskRunStatusActivity for one guarded task
+// transition. The call is a workflow activity with deterministic inputs, so its
+// result is recorded in the history and replay reproduces the same call.
+//
+// The contract mirrors the stage guard of #212 Part 2 exactly:
+//   - Applied == false happens ONLY when the stored status already equals the
+//     requested To (idempotent replay). It is logged at info and never fails
+//     the workflow: the store guard is the authority for this case.
+//   - Any other mismatch (current != To) is a StatusConflict error from the
+//     store (non-retryable, mapped by the activity). It is an invariant
+//     violation and the error is propagated so the workflow fails.
+//   - A missing row is ErrNotFound (non-retryable). It is impossible in the
+//     flow because startTaskRun precedes every write; the error is propagated.
+func updateTaskRunStatus(
+	ctx workflow.Context,
+	workspaceID, taskRunID uuid.UUID,
+	from, to runs.TaskStatus,
+) error {
+	var out activity.UpdateTaskRunStatusOutput
+	if err := workflow.ExecuteActivity(ctx, UpdateTaskRunStatusActivityName,
+		activity.UpdateTaskRunStatusInput{
+			WorkspaceID: workspaceID,
+			TaskRunID:   taskRunID,
+			From:        string(from),
+			To:          string(to),
+		}).Get(ctx, &out); err != nil {
+		return err
+	}
+	if !out.Applied {
+		workflow.GetLogger(ctx).Info("task run status not applied",
+			"task_run_id", taskRunID,
+			"requested_from", string(from),
+			"requested_to", string(to),
+			"stored", out.Status)
+	}
+	return nil
+}
+
+// taskRunName derives the task_runs.name label of the row. The task description
+// is the human-readable label; when it is absent the task id is used, and a run
+// with neither gets a stable fallback so the create never fails on a blank
+// name. The value is truncated to the 256 characters the column accepts.
+func taskRunName(input TaskRunInput) string {
+	name := strings.TrimSpace(input.TaskDescription)
+	if name == "" {
+		name = strings.TrimSpace(input.TaskID)
+	}
+	if name == "" {
+		name = "task run"
+	}
+	if runes := []rune(name); len(runes) > taskRunNameMaxLen {
+		name = string(runes[:taskRunNameMaxLen])
+	}
+	return name
+}
+
+// taskRunNameMaxLen is the task_runs.name length limit of migration 0002.
+const taskRunNameMaxLen = 256
 
 // AgentStepActivityName is the registered name of the AgentStep activity.
 const AgentStepActivityName = "AgentStep"
