@@ -11,6 +11,7 @@ type Store interface {
 	RunStore
 	StageRunStore
 	TaskRunStore
+	CleanupStore
 }
 
 // RunStore persists runs and is the only writer of runs.status.
@@ -49,6 +50,20 @@ type TaskRunStore interface {
 	// UpdateTaskRunStatus performs the guarded task transition.
 	UpdateTaskRunStatus(ctx context.Context, params UpdateTaskRunStatusParams) (UpdateTaskRunStatusResult, error)
 }
+
+// CleanupStore closes the open rows of a run at a terminal exit (#212 Part 6).
+type CleanupStore interface {
+	CleanupRun(ctx context.Context, params CleanupRunParams) (CleanupRunResult, error)
+}
+
+// CleanupRunParams are the terminal targets of the cleanup matrix.
+type CleanupRunParams struct {
+	WorkspaceID, RunID uuid.UUID
+	StageStatus        StageStatus
+	TaskStatus         TaskStatus
+}
+
+type CleanupRunResult struct{ StageRuns, TaskRuns int64 }
 
 // CreateRunParams is the input of CreateRun.
 type CreateRunParams struct {

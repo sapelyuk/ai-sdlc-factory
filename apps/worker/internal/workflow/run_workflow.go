@@ -175,6 +175,7 @@ func RunWorkflow(ctx workflow.Context, input RunInput) (*RunResult, error) {
 		defer func() {
 			if r := recover(); r != nil {
 				recordOutcome(gctx, input.WorkspaceID, runID, runs.OutcomeFailed)
+				cleanupRun(gctx, input.WorkspaceID, runID, runs.StageStatusFailed, runs.TaskStatusFailed)
 				panic(r)
 			}
 		}()
@@ -195,6 +196,7 @@ func RunWorkflow(ctx workflow.Context, input RunInput) (*RunResult, error) {
 		// and let the workflow complete as canceled. A missing or already-closed
 		// run is a silent no-op inside the activity (ADR-028 §5).
 		recordOutcome(ctx, input.WorkspaceID, runID, runs.OutcomeCancelled)
+		cleanupRun(ctx, input.WorkspaceID, runID, runs.StageStatusCancelled, runs.TaskStatusCancelled)
 		return nil, workflow.ErrCanceled
 	}
 
@@ -205,10 +207,13 @@ func RunWorkflow(ctx workflow.Context, input RunInput) (*RunResult, error) {
 	// 'running' after the run has ended. Retries are uncapped with bounded
 	// backoff, so RunWorkflow does not close while the outcome is unapplied.
 	outcome := runs.OutcomeSucceeded
+	stageStatus, taskStatus := runs.StageStatusApproved, runs.TaskStatusCompleted
 	if body.err != nil {
 		outcome = runs.OutcomeFailed
+		stageStatus, taskStatus = runs.StageStatusFailed, runs.TaskStatusFailed
 	}
 	recordOutcome(ctx, input.WorkspaceID, runID, outcome)
+	cleanupRun(ctx, input.WorkspaceID, runID, stageStatus, taskStatus)
 	return body.result, body.err
 }
 
@@ -313,6 +318,24 @@ func recordOutcome(ctx workflow.Context, workspaceID, runID uuid.UUID, outcome r
 		// overwrite the stored outcome.
 		workflow.GetLogger(ctx).Info("run outcome not applied",
 			"run_id", runID, "requested", string(outcome), "stored", out.Outcome)
+	}
+}
+
+// cleanupRun closes the open rows of a run at a terminal exit (#212 Part 6,
+// ADR-027 point 8), mirroring recordOutcome on a disconnected context.
+func cleanupRun(ctx workflow.Context, workspaceID, runID uuid.UUID, stage runs.StageStatus, task runs.TaskStatus) {
+	dctx, cancel := workflow.NewDisconnectedContext(ctx)
+	defer cancel()
+	var out runs.CleanupRunResult
+	err := workflow.ExecuteActivity(workflow.WithActivityOptions(dctx, outcomeActivityOptions), CleanupRunActivityName,
+		runs.CleanupRunParams{WorkspaceID: workspaceID, RunID: runID, StageStatus: stage, TaskStatus: task},
+	).Get(dctx, &out)
+	if err != nil {
+		workflow.GetLogger(ctx).Error("cleanup run rows failed", "run_id", runID, "error", err)
+		return
+	}
+	if out.StageRuns == 0 && out.TaskRuns == 0 {
+		workflow.GetLogger(ctx).Info("run cleanup not applied", "run_id", runID)
 	}
 }
 
@@ -627,8 +650,8 @@ func runAgentChild(
 	// A kill propagates to this child through the context scope (not
 	// ParentClosePolicy). RunWorkflow writes the stage_runs lifecycle around
 	// this child; the child writes its own task_runs row, bound to the stage
-	// run of the state it executes (#212 Part 5). Closing that row on a kill is
-	// tracked in #212 Part 6.
+	// run of the state it executes (#212 Part 5). Any row left open when the run
+	// terminalizes is closed by the RunWorkflow terminal cleanup (#212 Part 6).
 	// Only the task-level pair is forwarded: the run/day limits of RunInput
 	// stay aggregate-only, so a child must never see the run budget as its own
 	// per-task override. The task-level pair is defined by SYSTEM_DESIGN.md §7
@@ -776,8 +799,8 @@ func returnToSender(
 	// A kill propagates to this rework child through the context scope (not
 	// ParentClosePolicy). RunWorkflow writes the stage_runs lifecycle around
 	// this child; the child writes its own task_runs row, bound to the stage
-	// run of the review that rejected the work (#212 Part 5). Closing that row
-	// on a kill is tracked in #212 Part 6.
+	// run of the review that rejected the work (#212 Part 5). The RunWorkflow
+	// terminal cleanup closes any row left open at the run exit (#212 Part 6).
 	// Same rule as runAgentChild: only the task-level pair is forwarded, the
 	// run/day limits stay aggregate-only. The task-level pair is defined by
 	// SYSTEM_DESIGN.md §7 (max_cost_usd / max_steps, task level) and

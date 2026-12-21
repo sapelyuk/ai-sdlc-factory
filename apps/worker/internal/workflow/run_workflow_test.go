@@ -109,6 +109,10 @@ type RunWorkflowSuite struct {
 	outcomeStored    string
 	outcomeFailFirst int
 	outcomeAttempts  int
+	cleanupCalls     []runs.CleanupRunParams
+	cleanupApplied   bool
+	cleanupFailFirst int
+	cleanupAttempts  int
 	// realChild makes the registered TaskRunWorkflow child delegate to the
 	// real TaskRunWorkflow so the production agent path (limits, budget code,
 	// ReAct loop) is exercised instead of the hand-crafted mock (issue #197).
@@ -275,6 +279,10 @@ func (s *RunWorkflowSuite) resetEnv() {
 	s.outcomeStored = ""
 	s.outcomeFailFirst = 0
 	s.outcomeAttempts = 0
+	s.cleanupCalls = nil
+	s.cleanupApplied = true
+	s.cleanupFailFirst = 0
+	s.cleanupAttempts = 0
 	s.realChild = false
 	s.childResults = nil
 	s.dayCheckOut = nil
@@ -472,6 +480,18 @@ func (s *RunWorkflowSuite) registerActivities() {
 		}, nil
 	}, activity.RegisterOptions{Name: UpdateRunOutcomeActivityName})
 
+	s.env.RegisterActivityWithOptions(func(_ context.Context, in runs.CleanupRunParams) (runs.CleanupRunResult, error) {
+		s.cleanupCalls = append(s.cleanupCalls, in)
+		s.cleanupAttempts++
+		if s.cleanupAttempts <= s.cleanupFailFirst {
+			return runs.CleanupRunResult{}, errors.New("connection reset")
+		}
+		if !s.cleanupApplied {
+			return runs.CleanupRunResult{}, nil
+		}
+		return runs.CleanupRunResult{StageRuns: 1}, nil
+	}, activity.RegisterOptions{Name: CleanupRunActivityName})
+
 	s.env.RegisterActivityWithOptions(func(_ context.Context, in workeract.GateCheckInput) (workeract.GateCheckOutput, error) {
 		if s.gateErr != nil {
 			return workeract.GateCheckOutput{}, s.gateErr
@@ -585,6 +605,7 @@ func (s *RunWorkflowSuite) TestAC2_ReturnToSender() {
 		}
 	}
 	s.Equal(1, designUpdates, "the design transition must be applied exactly once")
+	s.Require().Len(s.cleanupCalls, 1, "a gate rejection is not terminal: cleanup runs once at the run exit")
 
 	found := false
 	for _, ev := range s.auditEvents.events {
@@ -1307,6 +1328,7 @@ func (s *RunWorkflowSuite) TestCancelWhileRunningWritesOutcome() {
 	s.Equal(wantRunID, s.outcomeCalls[0].RunID)
 	s.Equal("cancelled", s.outcomeCalls[0].Outcome)
 	s.Empty(s.updateCalls, "the SDLC status must not change after a cancel")
+	s.expectCleanup(runs.StageStatusCancelled, runs.TaskStatusCancelled)
 }
 
 // TestCancelDuringWaitGateWritesOutcome kills the run while it is blocked in a
@@ -1349,6 +1371,7 @@ func (s *RunWorkflowSuite) TestCancelDuringWaitGateWritesOutcome() {
 	s.Equal(wantRunID, s.outcomeCalls[0].RunID)
 	s.Equal("cancelled", s.outcomeCalls[0].Outcome)
 	s.Empty(s.updateCalls, "a cancel during the gate must not apply a transition")
+	s.expectCleanup(runs.StageStatusCancelled, runs.TaskStatusCancelled)
 }
 
 // ── Terminal outcome (ADR-027 point 3, #190) ──────────────────────
@@ -1371,6 +1394,14 @@ func (s *RunWorkflowSuite) expectTerminalOutcome(key string, want runs.RunOutcom
 func (s *RunWorkflowSuite) expectFailedRun(err error, key string) {
 	s.Error(err, "the failure path must return an error")
 	s.expectTerminalOutcome(key, runs.OutcomeFailed)
+	s.expectCleanup(runs.StageStatusFailed, runs.TaskStatusFailed)
+}
+
+func (s *RunWorkflowSuite) expectCleanup(stage runs.StageStatus, task runs.TaskStatus) {
+	s.Require().Len(s.cleanupCalls, 1, "the terminal exit must clean up exactly once")
+	s.Equal(s.outcomeCalls[0].RunID, s.cleanupCalls[0].RunID)
+	s.Equal(stage, s.cleanupCalls[0].StageStatus)
+	s.Equal(task, s.cleanupCalls[0].TaskStatus)
 }
 
 // TestCompletedRunWritesSucceededOutcome pins the #190 happy path: a run that
@@ -1388,6 +1419,7 @@ func (s *RunWorkflowSuite) TestCompletedRunWritesSucceededOutcome() {
 	s.Equal("design", result.Status)
 
 	s.expectTerminalOutcome(key, runs.OutcomeSucceeded)
+	s.expectCleanup(runs.StageStatusApproved, runs.TaskStatusCompleted)
 	// The outcome write is not a transition: the transition count is untouched.
 	s.Len(s.updateCalls, 4)
 }
@@ -1504,6 +1536,7 @@ func (s *RunWorkflowSuite) TestBudgetAbortWritesFailedOutcome() {
 	s.Require().Len(s.outcomeCalls, 1)
 	s.Equal(string(runs.OutcomeFailed), s.outcomeCalls[0].Outcome)
 	s.Equal(runs.RunID(outcomeWorkspace, key2), s.outcomeCalls[0].RunID)
+	s.expectCleanup(runs.StageStatusFailed, runs.TaskStatusFailed)
 
 	var runLevel *audit.Event
 	for i := range s.auditEvents.events {
@@ -1682,6 +1715,7 @@ func (s *RunWorkflowSuite) TestFeedbackDeadlineWritesSucceededOutcome() {
 	s.Require().NotNil(result)
 	s.Equal("monitoring", result.Status)
 	s.expectTerminalOutcome(key, runs.OutcomeSucceeded)
+	s.expectCleanup(runs.StageStatusApproved, runs.TaskStatusCompleted)
 }
 
 // ── Cancel / completion race (first writer wins) ──────────────────
@@ -1741,6 +1775,7 @@ func (s *RunWorkflowSuite) TestCancelAfterSuccessIsGuardRejected() {
 	// The store reports a run that is already closed with 'succeeded'.
 	s.outcomeApplied = false
 	s.outcomeStored = string(runs.OutcomeSucceeded)
+	s.cleanupApplied = false
 
 	key := "race-success-first-1"
 	s.env.RegisterDelayedCallback(func() {
@@ -1758,6 +1793,9 @@ func (s *RunWorkflowSuite) TestCancelAfterSuccessIsGuardRejected() {
 	s.True(s.logs.has("info", "run outcome not applied"),
 		"a guard rejection must be logged at info, not raised as an error")
 	s.False(s.logs.has("error", "record run outcome failed"))
+	s.Require().Len(s.cleanupCalls, 1, "the losing cleanup must not retry")
+	s.True(s.logs.has("info", "run cleanup not applied"),
+		"a cleanup guard rejection must be logged at info")
 }
 
 // TestOutcomeWriteIdempotentOnSecondAttempt pins the idempotency contract: the
@@ -1777,6 +1815,15 @@ func (s *RunWorkflowSuite) TestOutcomeWriteIdempotentOnSecondAttempt() {
 	s.True(s.logs.has("info", "run outcome not applied"))
 }
 
+func (s *RunWorkflowSuite) TestCleanupFailureIsLoggedAndDoesNotFailTheRun() {
+	s.env.RegisterActivityWithOptions(func(_ context.Context, _ runs.CleanupRunParams) (runs.CleanupRunResult, error) {
+		return runs.CleanupRunResult{}, temporal.NewNonRetryableApplicationError("cleanup rejected", "InvalidInput", nil)
+	}, activity.RegisterOptions{Name: CleanupRunActivityName})
+	_, err := s.runWorkflow(RunInput{WorkspaceID: outcomeWorkspace, IdempotencyKey: "cleanup-failure-1", Name: "cleanup failure"})
+	s.NoError(err)
+	s.True(s.logs.has("error", "cleanup run rows failed"))
+}
+
 // ── Outcome write retry policy (#190 invariant) ───────────────────
 
 // TestOutcomeWriteTransientErrorIsRetried proves a transient database error on
@@ -1784,6 +1831,7 @@ func (s *RunWorkflowSuite) TestOutcomeWriteIdempotentOnSecondAttempt() {
 func (s *RunWorkflowSuite) TestOutcomeWriteTransientErrorIsRetried() {
 	key := "outcome-transient-1"
 	s.outcomeFailFirst = 2
+	s.cleanupFailFirst = 2
 
 	result, err := s.runWorkflow(RunInput{
 		WorkspaceID: outcomeWorkspace, IdempotencyKey: key, Name: "transient outcome error",
@@ -1794,6 +1842,7 @@ func (s *RunWorkflowSuite) TestOutcomeWriteTransientErrorIsRetried() {
 	s.Require().Len(s.outcomeCalls, 3)
 	s.Equal(string(runs.OutcomeSucceeded), s.outcomeCalls[2].Outcome)
 	s.False(s.logs.has("error", "record run outcome failed"))
+	s.Equal(3, s.cleanupAttempts, "the cleanup write shares the uncapped retry policy")
 }
 
 // TestOutcomeWriteRetriedUntilAppliedUnderPersistentDBFailure proves the #190
@@ -1927,6 +1976,7 @@ func (s *RunWorkflowSuite) TestPanicInBodyWritesFailedOutcome() {
 	s.Contains(err.Error(), panicValue.Error(), "the panic value must be re-panicked unchanged")
 	s.False(temporal.IsCanceledError(err), "a panic is not a cancellation")
 	s.expectTerminalOutcome(key, runs.OutcomeFailed)
+	s.expectCleanup(runs.StageStatusFailed, runs.TaskStatusFailed)
 	s.False(s.logs.has("info", "run outcome not applied"))
 	s.False(s.logs.has("error", "record run outcome failed"))
 }

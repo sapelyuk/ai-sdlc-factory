@@ -165,6 +165,9 @@ func main() {
 	w.RegisterActivityWithOptions(activity.NewUpdateTaskRunStatusActivity(runStore).Execute, temporalactivity.RegisterOptions{
 		Name: wf.UpdateTaskRunStatusActivityName,
 	})
+	w.RegisterActivityWithOptions(activity.NewCleanupRunActivity(runStore).Execute, temporalactivity.RegisterOptions{
+		Name: wf.CleanupRunActivityName,
+	})
 	w.RegisterActivityWithOptions(activity.NewPublishRunEventActivity(publisher).Execute, temporalactivity.RegisterOptions{
 		Name: wf.PublishRunEventActivityName,
 	})

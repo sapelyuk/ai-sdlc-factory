@@ -57,6 +57,7 @@ func TestRunWorkflowCancellationWritesOutcomeIntegration(t *testing.T) {
 		"0001_init_squads_and_agents.up.sql",
 		"0002_init_tasks_and_sdlc.up.sql",
 		"0019_runs_outcome_and_specs_snapshot.up.sql",
+		"0020_stage_runs_cancelled_failed.up.sql",
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	t.Cleanup(cancel)
@@ -69,6 +70,7 @@ func TestRunWorkflowCancellationWritesOutcomeIntegration(t *testing.T) {
 	// Seed the run row in a non-terminal SDLC state so the "status unchanged"
 	// assertion is meaningful.
 	seedRunInStatus(t, ctx, pool, ws, key, runs.RunStatusBuild)
+	stageID, taskID := seedOpenStageAndTask(t, ctx, pool, ws, runID)
 
 	env := newCancellationEnv(t, store, blockedExternalEvidenceContract, "build")
 	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, time.Millisecond)
@@ -86,6 +88,10 @@ func TestRunWorkflowCancellationWritesOutcomeIntegration(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, runs.OutcomeCancelled, run.Outcome, "cancel must record the cancelled outcome")
 	assert.Equal(t, runs.RunStatusBuild, run.Status, "cancel must not change the SDLC status")
+	assert.Equal(t, "cancelled", rowStatus(t, ctx, pool, ws, "stage_runs", stageID),
+		"kill closes the open stage row as cancelled")
+	assert.Equal(t, "cancelled", rowStatus(t, ctx, pool, ws, "task_runs", taskID),
+		"kill closes the open task row as cancelled")
 }
 
 func TestRunWorkflowCancellationDuringGateWritesOutcomeIntegration(t *testing.T) {
@@ -182,7 +188,7 @@ func TestUpdateRunOutcomeActivityClosedRunIntegration(t *testing.T) {
 // newCancellationEnv builds a Temporal test environment with RunWorkflow and the
 // real UpdateRunOutcome activity (backed by store). Every other activity is
 // mocked. createStatus is the status the mocked CreateRun reports.
-func newCancellationEnv(t *testing.T, store runs.RunStore, contractJSON, createStatus string) *testsuite.TestWorkflowEnvironment {
+func newCancellationEnv(t *testing.T, store runs.Store, contractJSON, createStatus string) *testsuite.TestWorkflowEnvironment {
 	t.Helper()
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
@@ -237,9 +243,12 @@ func newCancellationEnv(t *testing.T, store runs.RunStore, contractJSON, createS
 	env.RegisterActivityWithOptions(func(_ context.Context, _ workeractivity.ApprovalDecideInput) error { return nil }, activity.RegisterOptions{Name: workflow.ApprovalDecideActivityName})
 	env.RegisterActivityWithOptions(func(_ context.Context, _ audit.Event) error { return nil }, activity.RegisterOptions{Name: workflow.AuditRecordActivityName})
 
-	// The real cancellation writer.
+	// The real cancellation writers.
 	env.RegisterActivityWithOptions(workeractivity.NewUpdateRunOutcomeActivity(store).Execute, activity.RegisterOptions{
 		Name: workflow.UpdateRunOutcomeActivityName,
+	})
+	env.RegisterActivityWithOptions(workeractivity.NewCleanupRunActivity(store).Execute, activity.RegisterOptions{
+		Name: workflow.CleanupRunActivityName,
 	})
 	return env
 }
@@ -274,6 +283,42 @@ func seedRunInStatus(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ws u
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit(ctx))
 	return runID
+}
+
+// seedOpenStageAndTask inserts one running stage_runs row and one running
+// task_runs row of the run, so the kill cleanup has open rows to close.
+func seedOpenStageAndTask(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ws, runID uuid.UUID) (uuid.UUID, uuid.UUID) {
+	squadID, profileID, agentID, stageID, taskID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `SELECT set_config('app.current_workspace_id', $1, true)`, ws.String())
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `
+		WITH s AS (INSERT INTO squads (id, workspace_id, name) VALUES ($1, $2, 'squad') RETURNING id),
+		     p AS (INSERT INTO model_profiles (id, workspace_id, name, provider, model_name, capability)
+		           VALUES ($3, $2, 'p', 'test', 'm', 'code-fast') RETURNING id),
+		     a AS (INSERT INTO agents (id, squad_id, workspace_id, name, role_version, model_profile_id)
+		           SELECT $4, s.id, $2, 'a', 'v1', p.id FROM s, p RETURNING id),
+		     st AS (INSERT INTO stage_runs (id, run_id, workspace_id, name, status)
+		            VALUES ($5, $6, $2, 'Build', 'running') RETURNING id)
+		INSERT INTO task_runs (id, stage_run_id, workspace_id, name, agent_id, status)
+		SELECT $7, st.id, $2, 'task', a.id, 'running' FROM st, a`,
+		squadID, ws, profileID, agentID, stageID, runID, taskID)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit(ctx))
+	return stageID, taskID
+}
+
+// rowStatus reads the status of one row under the workspace RLS scope.
+func rowStatus(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ws uuid.UUID, table string, id uuid.UUID) string {
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, `SELECT set_config('app.current_workspace_id', $1, true)`, ws.String())
+	require.NoError(t, err)
+	var status string
+	require.NoError(t, tx.QueryRow(ctx, `SELECT status FROM `+table+` WHERE id = $1`, id).Scan(&status))
+	return status
 }
 
 // setRunOutcomeDirect forces runs.outcome to model a run that already reached a

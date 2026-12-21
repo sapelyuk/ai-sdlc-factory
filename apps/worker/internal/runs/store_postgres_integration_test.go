@@ -421,6 +421,64 @@ func TestPostgresStoreRunTerminalOutcome(t *testing.T) {
 		"a terminal outcome must not be overwritten (first writer wins)")
 }
 
+// TestPostgresStoreCleanupRun pins the #212 Part 6 cleanup at the DB level:
+// open stage/task rows close, terminal rows stay immutable, a replay is a no-op.
+func TestPostgresStoreCleanupRun(t *testing.T) {
+	pool := startRunsPostgres(t, "runs_cleanup_test")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	t.Cleanup(cancel)
+
+	store := NewPostgresStore(pool)
+	ws, runID := uuid.New(), uuid.New()
+	seedWorkspace(t, ctx, pool, ws, "cleanup")
+	agentID := seedAgent(t, ctx, pool, ws)
+	stageIDs, taskIDs := [3]uuid.UUID{uuid.New(), uuid.New(), uuid.New()}, [3]uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `SELECT set_config('app.current_workspace_id', $1, true)`, ws.String())
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `INSERT INTO runs (id, workspace_id, name, status, outcome) VALUES ($1, $2, 'cleanup', 'research', 'running')`, runID, ws)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO stage_runs (id, run_id, workspace_id, name, status)
+		SELECT id, $2, $3, 'stage', status FROM unnest($1::uuid[], $4::text[]) AS t(id, status)`,
+		stageIDs[:], runID, ws, []string{"pending", "running", "approved"})
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO task_runs (id, stage_run_id, workspace_id, name, agent_id, status)
+		SELECT id, stage_id, $2, 'task', $3, status FROM unnest($1::uuid[], $4::uuid[], $5::text[]) AS t(id, stage_id, status)`,
+		taskIDs[:], ws, agentID, stageIDs[:], []string{"pending", "running", "completed"})
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit(ctx))
+
+	res, err := store.CleanupRun(ctx, CleanupRunParams{
+		WorkspaceID: ws, RunID: runID, StageStatus: StageStatusCancelled, TaskStatus: TaskStatusCancelled,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, CleanupRunResult{StageRuns: 2, TaskRuns: 2}, res, "pending and running rows are closed")
+	replay, err := store.CleanupRun(ctx, CleanupRunParams{
+		WorkspaceID: ws, RunID: runID, StageStatus: StageStatusFailed, TaskStatus: TaskStatusFailed,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, CleanupRunResult{}, replay, "a replay is a no-op")
+
+	assert.Equal(t, "cancelled", rowStatus(t, ctx, pool, ws, "stage_runs", stageIDs[0]))
+	assert.Equal(t, "approved", rowStatus(t, ctx, pool, ws, "stage_runs", stageIDs[2]))
+	assert.Equal(t, "cancelled", rowStatus(t, ctx, pool, ws, "task_runs", taskIDs[0]))
+	assert.Equal(t, "completed", rowStatus(t, ctx, pool, ws, "task_runs", taskIDs[2]))
+}
+
+func rowStatus(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ws uuid.UUID, table string, id uuid.UUID) string {
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, `SELECT set_config('app.current_workspace_id', $1, true)`, ws.String())
+	require.NoError(t, err)
+	var status string
+	require.NoError(t, tx.QueryRow(ctx, `SELECT status FROM `+table+` WHERE id = $1`, id).Scan(&status))
+	return status
+}
+
 func seedWorkspace(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ws uuid.UUID, name string) {
 	t.Helper()
 	tx, err := pool.Begin(ctx)

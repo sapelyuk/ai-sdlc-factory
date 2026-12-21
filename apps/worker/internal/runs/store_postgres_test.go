@@ -784,6 +784,42 @@ func TestUpdateTaskRunStatus_NotFoundAndInvalid(t *testing.T) {
 	assert.ErrorIs(t, err, ErrInvalidParams)
 }
 
+// ── CleanupRun ─────────────────────────────────────────────
+
+func TestCleanupRun_ClosesOpenStageAndTaskRows(t *testing.T) {
+	tx := &fakeTx{execTags: []string{"UPDATE 2", "UPDATE 1"}}
+	store := &PostgresStore{pool: &fakePool{tx: tx}}
+	res, err := store.CleanupRun(context.Background(), CleanupRunParams{
+		WorkspaceID: uuid.New(), RunID: uuid.New(),
+		StageStatus: StageStatusCancelled, TaskStatus: TaskStatusCancelled,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), res.StageRuns)
+	assert.Equal(t, int64(1), res.TaskRuns)
+	require.Len(t, tx.execSQL, 2)
+	assert.Contains(t, tx.execSQL[0], "WHERE run_id = $1 AND status IN ('pending', 'running')")
+	assert.Contains(t, tx.execSQL[1], "UPDATE task_runs")
+	assert.Contains(t, tx.execSQL[1], "SELECT id FROM stage_runs WHERE run_id = $1")
+	assert.Contains(t, tx.execSQL[1], "status IN ('pending', 'running')")
+}
+
+func TestCleanupRun_RejectsInvalidTargetsAndReportsExecError(t *testing.T) {
+	for _, params := range []CleanupRunParams{
+		{RunID: uuid.New(), StageStatus: StageStatusCancelled, TaskStatus: TaskStatusCancelled},
+		{WorkspaceID: uuid.New(), StageStatus: StageStatusCancelled, TaskStatus: TaskStatusCancelled},
+		{WorkspaceID: uuid.New(), RunID: uuid.New(), StageStatus: StageStatusRunning, TaskStatus: TaskStatusCancelled},
+		{WorkspaceID: uuid.New(), RunID: uuid.New(), StageStatus: StageStatusCancelled, TaskStatus: TaskStatusRunning},
+	} {
+		_, err := (&PostgresStore{pool: &fakePool{tx: &fakeTx{}}}).CleanupRun(context.Background(), params)
+		assert.ErrorIs(t, err, ErrInvalidParams)
+	}
+	_, err := (&PostgresStore{pool: &fakePool{tx: &fakeTx{execErr: errors.New("boom")}}}).CleanupRun(context.Background(), CleanupRunParams{
+		WorkspaceID: uuid.New(), RunID: uuid.New(), StageStatus: StageStatusFailed, TaskStatus: TaskStatusFailed,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cleanup run")
+}
+
 // ── transaction plumbing ───────────────────────────────────
 
 func TestInTenant_BeginError(t *testing.T) {
