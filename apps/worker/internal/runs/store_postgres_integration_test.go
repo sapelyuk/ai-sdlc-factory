@@ -421,8 +421,7 @@ func TestPostgresStoreRunTerminalOutcome(t *testing.T) {
 		"a terminal outcome must not be overwritten (first writer wins)")
 }
 
-// TestPostgresStoreCleanupRun pins the #212 Part 6 cleanup at the DB level:
-// open stage/task rows close, terminal rows stay immutable, a replay is a no-op.
+// TestPostgresStoreCleanupRun pins the #212 Part 6 cleanup: open rows close, terminal rows stay immutable, a replay is a no-op.
 func TestPostgresStoreCleanupRun(t *testing.T) {
 	pool := startRunsPostgres(t, "runs_cleanup_test")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -456,9 +455,7 @@ func TestPostgresStoreCleanupRun(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, CleanupRunResult{StageRuns: 2, TaskRuns: 2}, res, "pending and running rows are closed")
-	replay, err := store.CleanupRun(ctx, CleanupRunParams{
-		WorkspaceID: ws, RunID: runID, StageStatus: StageStatusFailed, TaskStatus: TaskStatusFailed,
-	})
+	replay, err := store.CleanupRun(ctx, CleanupRunParams{WorkspaceID: ws, RunID: runID, StageStatus: StageStatusFailed, TaskStatus: TaskStatusFailed})
 	require.NoError(t, err)
 	assert.Equal(t, CleanupRunResult{}, replay, "a replay is a no-op")
 

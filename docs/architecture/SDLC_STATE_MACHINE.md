@@ -233,12 +233,10 @@ conflict fails the workflow and is escalated to a human (issue #40).
   feedback-timeout exit (the Monitoring → Research loop stopping at its deadline,
   §7) is a designed normal stop, not an escalation failure, so it is recorded as
   `succeeded`. The outcome write never changes `runs.status`.
-- Writers (ADR-027 §8, issue #212): `RunWorkflow` writes `runs.status`, `runs.outcome` and
-  `stage_runs.status` (via activities); `TaskRunWorkflow` creates and transitions its own
-  `task_runs` row. The API is read-only for them (`approvals` excepted). Terminal cleanup in
-  `RunWorkflow`: kill → open stage/task rows `cancelled`, failure exit → `failed`, deadline
-  stop → open monitoring row `approved` (any open task row `completed`); guarded
-  non-terminal transitions only, never deletion; gate rejection is not terminal.
+- Writers (ADR-027 §8, issue #212): `RunWorkflow` writes `runs.status`, `runs.outcome` and `stage_runs.status` (via activities);
+  `TaskRunWorkflow` creates and transitions its own `task_runs` row. The API is read-only for them (`approvals` excepted).
+  Terminal cleanup in `RunWorkflow`: kill → open stage/task rows `cancelled`, failure exit → `failed`, deadline stop → open
+  monitoring row `approved` (any open task row `completed`); guarded non-terminal transitions only, never deletion; gate rejection is not terminal.
 - A run-level or day-level budget abort in `RunWorkflow` (issue #197) is a
   failure exit: the abort error maps to `runs.outcome='failed'` (ADR-027 §3
   invariant). It happens before the next child starts and is audited as
