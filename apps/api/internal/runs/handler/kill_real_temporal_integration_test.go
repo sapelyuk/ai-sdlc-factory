@@ -95,8 +95,8 @@ var (
 
 // killRunMigrations are the tables the kill path touches: workspaces/runs/
 // stage_runs (0001, 0002), the tamper-evident audit_log (0007 + 0014), the
-// approvals table the run detail read joins (0016..0018) and runs.outcome plus
-// runs.specs_snapshot (0019).
+// approvals table the run detail read joins (0016..0018), runs.outcome plus
+// runs.specs_snapshot (0019) and the stage_runs cancelled/failed CHECK (0020).
 var killRunMigrations = []string{
 	"0001_init_squads_and_agents.up.sql",
 	"0002_init_tasks_and_sdlc.up.sql",
@@ -106,6 +106,7 @@ var killRunMigrations = []string{
 	"0017_approvals_run_id.up.sql",
 	"0018_approvals_run_id_set_null.up.sql",
 	"0019_runs_outcome_and_specs_snapshot.up.sql",
+	"0020_stage_runs_cancelled_failed.up.sql",
 }
 
 // TestKillRun_RealTemporalIntegration is the real Temporal kill switch flow:

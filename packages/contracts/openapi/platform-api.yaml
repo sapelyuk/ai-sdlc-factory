@@ -908,8 +908,8 @@ paths:
         `RunWorkflow`. The workflow cancellation handler writes
         `runs.outcome = 'cancelled'`; the workflow remains the single writer of
         the run row (ADR-027 §1, §3, ADR-028 §5). The kill also expires the
-        run's pending approvals (ADR-028 §5). It does not update `stage_runs` or
-        `task_runs` rows until their lifecycle is wired (tracked in #212).
+        run's pending approvals (ADR-028 §5) and closes the run's open
+        `stage_runs` and `task_runs` rows as `cancelled` (ADR-027 point 8).
         Requires owner or admin role.
         ADR-013 (R3 — always human approve for destructive).
 

@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -327,6 +328,26 @@ func TestPlatformAPIStageRunStatusEnum(t *testing.T) {
 	want := []string{"pending", "running", "approved", "rejected", "skipped", "cancelled", "failed"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("StageRun.status enum = %v, want %v", got, want)
+	}
+}
+
+// TestPlatformAPIKillRunDescription pins the kill contract truth (#212 Part 6).
+func TestPlatformAPIKillRunDescription(t *testing.T) {
+	_, sourceFile, _, _ := runtime.Caller(0)
+	specData, err := os.ReadFile(filepath.Join(filepath.Dir(sourceFile), "..", "..", "..", "..",
+		"packages", "contracts", "openapi", "platform-api.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	if err := yaml.Unmarshal(specData, &document); err != nil {
+		t.Fatal(err)
+	}
+	paths, _ := document["paths"].(map[string]any)
+	post, _ := paths["/api/v1/runs/{id}/kill"].(map[string]any)["post"].(map[string]any)
+	description, _ := post["description"].(string)
+	if !strings.Contains(description, "pending approvals") || !strings.Contains(description, "`stage_runs` and `task_runs` rows as `cancelled`") || strings.Contains(description, "#212") {
+		t.Errorf("kill description does not match the contract truth: %q", description)
 	}
 }
 

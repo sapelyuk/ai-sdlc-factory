@@ -538,6 +538,26 @@ func (a *UpdateTaskRunStatusActivity) Execute(ctx context.Context, input UpdateT
 	}, nil
 }
 
+// ── CleanupRun ────────────────────────────────────────────────────
+
+// CleanupRunActivity closes the open stage_runs and task_runs rows of a run at
+// a terminal exit (#212 Part 6): the input carries the terminal matrix targets.
+type CleanupRunActivity struct{ store runs.CleanupStore }
+
+// NewCleanupRunActivity creates the activity.
+func NewCleanupRunActivity(store runs.CleanupStore) *CleanupRunActivity {
+	return &CleanupRunActivity{store: store}
+}
+
+// Execute applies the cleanup; the store validates the IDs and terminal targets.
+func (a *CleanupRunActivity) Execute(ctx context.Context, input runs.CleanupRunParams) (runs.CleanupRunResult, error) {
+	result, err := a.store.CleanupRun(ctx, input)
+	if err != nil {
+		return runs.CleanupRunResult{}, mapRunStoreError(err)
+	}
+	return result, nil
+}
+
 // ── PublishRunEvent ───────────────────────────────────────────────
 
 // PublishRunEventInput publishes one transition that was already persisted

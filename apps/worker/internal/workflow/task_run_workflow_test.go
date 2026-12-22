@@ -564,9 +564,9 @@ func (s *TaskRunStatusSuite) TestTaskRunStatus_IdempotentReplayIsLoggedNotFailed
 	s.Equal(string(runs.TaskStatusCompleted), s.store.status(uuid.MustParse(input.TaskRunID)))
 }
 
-// TestTaskRunStatus_KillLeavesTheRowUntouched pins the Part 5 boundary of the
-// cancellation path: a kill does not terminalize the task row. The cleanup of
-// rows left running by a kill is a separate concern (#212 Part 6).
+// TestTaskRunStatus_KillLeavesTheRowUntouched pins the child boundary of the
+// cancellation path: the child does not terminalize its own row on cancel; the
+// run-level cleanup (#212 Part 6) closes rows left running by a kill.
 func (s *TaskRunStatusSuite) TestTaskRunStatus_KillLeavesTheRowUntouched() {
 	release := make(chan struct{})
 	defer close(release)

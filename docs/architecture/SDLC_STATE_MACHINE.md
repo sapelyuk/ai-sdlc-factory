@@ -1,6 +1,6 @@
 # SDLC State Machine — ai-sdlc-factory
 
-**Version 1.11 · 18.12.2026**
+**Version 1.12 · 21.12.2026**
 
 ## 1. Overview
 
@@ -233,6 +233,10 @@ conflict fails the workflow and is escalated to a human (issue #40).
   feedback-timeout exit (the Monitoring → Research loop stopping at its deadline,
   §7) is a designed normal stop, not an escalation failure, so it is recorded as
   `succeeded`. The outcome write never changes `runs.status`.
+- Writers (ADR-027 §8, issue #212): `RunWorkflow` writes `runs.status`, `runs.outcome` and `stage_runs.status` (via activities);
+  `TaskRunWorkflow` creates and transitions its own `task_runs` row. The API is read-only for them (`approvals` excepted).
+  Terminal cleanup in `RunWorkflow`: kill → open stage/task rows `cancelled`, failure exit → `failed`, deadline stop → open
+  monitoring row `approved` (any open task row `completed`); guarded non-terminal transitions only, never deletion; gate rejection is not terminal.
 - A run-level or day-level budget abort in `RunWorkflow` (issue #197) is a
   failure exit: the abort error maps to `runs.outcome='failed'` (ADR-027 §3
   invariant). It happens before the next child starts and is audited as
@@ -243,6 +247,7 @@ conflict fails the workflow and is escalated to a human (issue #40).
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.12 | 21.12.2026 | Section 10: stage/task writer assignment and the terminal cleanup matrix (kill → `cancelled`, failure exits → `failed`, feedback-deadline stop → `approved`/`completed`; guarded, never deletion; gate rejection not terminal) (#212, ADR-027 §8). |
 | 1.11 | 18.12.2026 | Section 9: aligned the pinned snapshot set with the resolvable set (`role_versions[]`, `team_version`, `process_version`), deferred the remaining fields with reasons, documented `runs.slp_version` as an unused column; section 10: replay returns 409 Conflict and snapshot equality is semantic JSON equality (#185, ADR-027 §6). |
 | 1.10 | 18.12.2026 | Sections 2 and 7: a `scheduled` state waits for a `transition_request` signal until the feedback deadline (not a time-based trigger); the API rejects transitions with the `scheduled` initiator with 409 before signalling (#184, ADR-028 §4). |
 | 1.9 | 17.12.2026 | Section 2: per-state `worker` classification (`agent` / `human` / `external` / `scheduled`) mirrored in `sdlc_transitions.json`; documented its distinction from the organizational `Responsible` role and the transition `initiator` (#177). |

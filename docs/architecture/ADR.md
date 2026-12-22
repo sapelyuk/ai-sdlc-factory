@@ -597,6 +597,23 @@ that does not match the executed transition.
    may therefore have several `stage_runs` rows for the same run across
    feedback cycles; `(run_id, status)` is not unique, ordering is by creation
    time.
+8. **Row writers and terminal cleanup (issue #212).** `runs.status` and
+   `runs.outcome`: `RunWorkflow`. `stage_runs.status`: `RunWorkflow` through the
+   `CreateStageRun`/`UpdateStageRunStatus` activities. `task_runs` create and
+   status: `TaskRunWorkflow` through the `CreateTaskRun`/`UpdateTaskRunStatus`
+   activities; task rows exist only for `RunWorkflow`-driven children (the
+   chain/SDLC launch sites are dormant and take the skip-create path), and an FK
+   rejection on create stays retryable per the store mapper. Cancellation
+   cleanup: `RunWorkflow` terminal paths through one `CleanupRun` store method
+   and activity, awaited on a disconnected context with uncapped,
+   bounded-backoff retries (the `recordOutcome` pattern). The API stays
+   read-only for these tables; `approvals` is the exception (API writer via
+   #188). Cleanup is guarded terminal-state
+   transitions only, never deletion (cascades remain the only removal path):
+   kill → open stage/task rows `cancelled`; error, panic or budget abort
+   (`outcome = 'failed'`) → `failed`; feedback-deadline stop (`outcome =
+   'succeeded'`) → the open monitoring row `approved`, any open task row
+   `completed`. A gate rejection (`stay_in_state`) is not terminal: no cleanup.
 
 **Consequences.**
 - The API is stateless with respect to run status and cannot diverge from the
@@ -706,13 +723,11 @@ The platform has no REST endpoint for listing runs or recording state transition
    `pending` wins — if the API kill or a decision got there first, the worker
    expiry is a no-op with `expired = false` and only the winning path's audit
    event exists.
-   Known limitations (tracked in #212): `stage_runs` rows are created
-   `pending` and never transitioned in current production, and `task_runs` rows
-   are not created by production code; this holds until the stage/task status
-   writers are wired. The kill path expires pending approvals, but non-kill
-   terminal paths (error, panic, budget abort) leave them pending; cancellation
-   is cooperative (a pending cancel is delivered only when the worker is up —
-   the run cannot progress without the worker anyway).
+   Stage and task rows: the kill closes the run's open `stage_runs` and
+   `task_runs` rows as `cancelled` (ADR-027 point 8). The kill path expires
+   pending approvals, but non-kill terminal paths (error, panic, budget abort)
+   leave them pending; cancellation is cooperative (delivered only when the
+   worker is up — the run cannot progress without it).
    Delivery plan: two PRs — the worker PR first (cancellation handler +
    `UpdateRunOutcome`), the API PR second (#137 is the umbrella issue).
    Temporal environment: reuse `TEMPORAL_HOST` and the default namespace (as
@@ -738,6 +753,7 @@ The platform has no REST endpoint for listing runs or recording state transition
 
 | Version | Date | Changes |
 |---|---|---|
+| 1.22 | 21.12.2026 | ADR-027 §8: explicit row writers (`runs`/`stage_runs`/`task_runs`/cleanup), API read-only with the `approvals` exception, terminal cleanup matrix (kill → `cancelled`, failure exits → `failed`, succeeded stop → `approved`/`completed`, gate rejection not terminal), guarded first-writer-wins transitions, never deletion (issue #212). ADR-028 §5: kill closes open stage/task rows as `cancelled`, limitation dropped. |
 | 1.21 | 18.12.2026 | ADR-028 §5: extended `approval_expired` coverage to the worker deadline path — `ApprovalExpire` returns `{expired, snapshot}` from the conditional UPDATE ... RETURNING, `WaitGate` emits the audit via `AuditRecord` only on a transitioned row (actor `system:worker`, key `approval_expired:<approval_id>`, trigger `deadline`, verbatim `run_id`/`risk_level` including `""`), documented race/no-event semantics and replay dedupe (issue #211). |
 | 1.20 | 18.12.2026 | ADR-027 §6: amended the `specs_snapshot` field set to the resolvable set (`team_version`, `process_version`, `role_versions[]`), deferred `model_profiles[]`, `knowledge_snapshot_id` and `slp_version`/`slpr_version`/`am_version` with reasons, documented `runs.slp_version` as an unused column, corrected replay semantics to `409 Conflict` and snapshot equality to canonical/semantic JSON equality (issue #185). |
 | 1.19 | 18.12.2026 | ADR-028 §4: API channel policy — the API rejects transitions whose initiator is `scheduled` with 409 before signalling (contract initiator data + one API predicate, worker unchanged); documents the accepted consequence (no production producer of monitoring → research) and the buffered-signal limitation for non-scheduled initiators (issue #184). |

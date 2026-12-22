@@ -149,8 +149,8 @@ func TaskRunWorkflow(ctx workflow.Context, input TaskRunInput) (result *TaskRunR
 	// when it returns an error (task-level budget abort, step failure, ...) or
 	// unwinds without one: a panic leaves err == nil and result == nil, which
 	// must never close the row completed. A kill cancels the workflow context:
-	// the row is left untouched there, the cancellation cleanup is a separate
-	// concern (#212 Part 6).
+	// the row is left untouched there; the run-level terminal cleanup in
+	// RunWorkflow closes it on the kill (#212 Part 6, ADR-027 §8).
 	defer func() {
 		if isWorkflowCanceled(ctx) {
 			return

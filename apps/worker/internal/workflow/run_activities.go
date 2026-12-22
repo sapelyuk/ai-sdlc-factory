@@ -31,6 +31,9 @@ const (
 	// UpdateTaskRunStatusActivityName persists a guarded task transition.
 	UpdateTaskRunStatusActivityName = "UpdateTaskRunStatus"
 
+	// CleanupRunActivityName closes the open rows of a run at a terminal exit.
+	CleanupRunActivityName = "CleanupRun"
+
 	// PublishRunEventActivityName publishes a transition event to JetStream.
 	PublishRunEventActivityName = "PublishRunEvent"
 

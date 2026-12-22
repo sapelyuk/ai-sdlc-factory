@@ -416,6 +416,37 @@ func (s *PostgresStore) UpdateTaskRunStatus(ctx context.Context, params UpdateTa
 	return out, nil
 }
 
+// CleanupRun closes the open rows of a run at a terminal exit (#212 Part 6):
+// only non-terminal rows move (first writer wins); task rows join via stage_runs.
+func (s *PostgresStore) CleanupRun(ctx context.Context, params CleanupRunParams) (CleanupRunResult, error) {
+	if params.WorkspaceID == uuid.Nil || params.RunID == uuid.Nil ||
+		!params.StageStatus.Terminal() || !params.TaskStatus.Terminal() {
+		return CleanupRunResult{}, fmt.Errorf("runs: cleanup run: invalid params: %w", ErrInvalidParams)
+	}
+	var out CleanupRunResult
+	err := s.inTenant(ctx, params.WorkspaceID, func(tx pgx.Tx) error {
+		stageTag, err := tx.Exec(ctx, `UPDATE stage_runs SET status = $2, completed_at = now(), updated_at = now()
+			WHERE run_id = $1 AND status IN ('pending', 'running')`,
+			params.RunID, string(params.StageStatus))
+		if err != nil {
+			return err
+		}
+		taskTag, err := tx.Exec(ctx, `UPDATE task_runs SET status = $2, completed_at = now(), updated_at = now()
+			WHERE stage_run_id IN (SELECT id FROM stage_runs WHERE run_id = $1)
+			  AND status IN ('pending', 'running')`,
+			params.RunID, string(params.TaskStatus))
+		if err != nil {
+			return err
+		}
+		out = CleanupRunResult{StageRuns: stageTag.RowsAffected(), TaskRuns: taskTag.RowsAffected()}
+		return nil
+	})
+	if err != nil {
+		return CleanupRunResult{}, wrap("cleanup run", err)
+	}
+	return out, nil
+}
+
 // inTenant runs fn inside a transaction scoped to workspaceID by RLS.
 func (s *PostgresStore) inTenant(ctx context.Context, workspaceID uuid.UUID, fn func(pgx.Tx) error) error {
 	if s.pool == nil {

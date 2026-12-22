@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.temporal.io/sdk/temporal"
 
 	"github.com/sapelyuk/ai-sdlc-factory/apps/worker/internal/runevents"
@@ -845,6 +847,44 @@ func TestUpdateTaskRunStatusActivityMapsStoreErrors(t *testing.T) {
 	_, err = NewUpdateTaskRunStatusActivity(store).Execute(context.Background(), UpdateTaskRunStatusInput{
 		WorkspaceID: uuid.New(), TaskRunID: uuid.New(), From: "running", To: "completed",
 	})
+	requireRetryable(t, err)
+}
+
+// ── CleanupRun ────────────────────────────────────────────────────
+
+type fakeCleanupStore struct {
+	result runs.CleanupRunResult
+	err    error
+}
+
+func (s *fakeCleanupStore) CleanupRun(context.Context, runs.CleanupRunParams) (runs.CleanupRunResult, error) {
+	return s.result, s.err
+}
+
+func TestCleanupRunActivity(t *testing.T) {
+	ws, runID := uuid.New(), uuid.New()
+	input := runs.CleanupRunParams{
+		WorkspaceID: ws, RunID: runID, StageStatus: runs.StageStatusCancelled, TaskStatus: runs.TaskStatusCancelled,
+	}
+	store := &fakeCleanupStore{result: runs.CleanupRunResult{StageRuns: 2, TaskRuns: 1}}
+	out, err := NewCleanupRunActivity(store).Execute(context.Background(), input)
+	require.NoError(t, err)
+	assert.Equal(t, runs.CleanupRunResult{StageRuns: 2, TaskRuns: 1}, out)
+
+	failed := input
+	failed.StageStatus, failed.TaskStatus = runs.StageStatusFailed, runs.TaskStatusFailed
+	for _, test := range []struct {
+		err      error
+		wantType string
+	}{
+		{&runs.ConflictError{Resource: "stage_run", Current: "approved"}, "StatusConflict"},
+		{runs.ErrNotFound, "NotFound"},
+		{runs.ErrInvalidParams, "InvalidInput"},
+	} {
+		_, err := NewCleanupRunActivity(&fakeCleanupStore{err: test.err}).Execute(context.Background(), failed)
+		requireNonRetryable(t, err, test.wantType)
+	}
+	_, err = NewCleanupRunActivity(&fakeCleanupStore{err: errors.New("connection reset")}).Execute(context.Background(), failed)
 	requireRetryable(t, err)
 }
 
