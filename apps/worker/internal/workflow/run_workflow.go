@@ -616,10 +616,10 @@ func updateStageRunStatus(
 // Non-human workers (agent, external, scheduled) close approved; a human gate
 // closes approved or rejected per the gate outcome.
 //
-// The rejected branch is defensive: today the terminal write is reached only
-// with gatePassed == true (a gate rejection continues with stay_in_state), so
-// the rejected mapping is kept for the #212 Part 4 cleanup matrix where
-// gate-outcome terminalization may land. The contract defines no skipped
+// The rejected branch is defensive: the terminal write is reached only with
+// gatePassed == true (a gate rejection continues with stay_in_state). The
+// rejected mapping is kept defensively; the terminal cleanup matrix (ADR-027
+// §8) does not terminalize a gate rejection. The contract defines no skipped
 // transition, so this writer never emits StageStatusSkipped (derived from
 // sdlc_transitions.json, not invented).
 func stageTerminalStatus(contract *statemachine.Contract, state string, gatePassed bool) runs.StageStatus {
