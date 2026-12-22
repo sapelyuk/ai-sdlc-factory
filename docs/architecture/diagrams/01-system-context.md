@@ -2,37 +2,33 @@
 
 **ai-sdlc-factory — System Context (C4 Level 1)**
 
-v1.2 | 16.10.2026 | ADR-001…ADR-020
-
-Migrated from `01-system-context.drawio` to Mermaid (#202); diagram content unchanged.
+Source: `C4-1-system-context.drawio`, verified against current code (#217). Dashed border = stub / planned.
 
 ```mermaid
 flowchart LR
-    owner["Owner / Operator<br/>[Person]<br/>Assembles teams, sets autonomy and approve"]
-    reviewers["Human reviewers<br/>[Person, optional]<br/>Confirm R3 actions, review the architecture"]
-    platform["ai-sdlc-factory<br/>[Software System]<br/>Platform for building and orchestrating product teams of AI agents"]
-    kbsrc["Knowledge sources<br/>[External System]<br/>Confluence, Notion, files, web pages, API docs"]
-    res["Research sources<br/>[External System]<br/>Web search, competitors, reviews, interviews"]
-    llm["LLM providers<br/>[External System]<br/>OpenAI, Anthropic, Google, Ollama / vLLM (local)"]
-    vcs["Git hosting<br/>[External System]<br/>GitHub, GitLab, Gitea"]
-    ci["CI/CD and cloud<br/>[External System]<br/>GitHub Actions, GitLab CI, Argo CD, Kubernetes"]
-    trackers["Issue trackers<br/>[External System]<br/>Linear, Jira, GitHub Issues, built-in Kanban"]
-    design["Design tools<br/>[External System]<br/>Figma, HTML/SVG prototypes"]
+    admin["Platform Admin / Owner<br/>[Person]<br/>Defines roles, teams, processes; approves R3 actions and quality gates"]
+    operator["Operator<br/>[Person]<br/>Starts runs, monitors stages, handles escalations"]
+    viewer["Viewer / Stakeholder<br/>[Person]<br/>Reads runs, registry, approvals, stage and task state"]
+    platform["ai-sdlc-factory<br/>[Software System]<br/>Agent teams execute Idea → Research → Requirements → Design → Architecture → Plan → Dev → Review → QA → Build → Release → Deploy → Monitoring; gates, budgets, audit and policies keep humans in control"]
+    llm["LLM Providers<br/>[External System]<br/>Anthropic, OpenAI-compatible (OpenAI, Google, DeepSeek, Groq), Ollama (local / private)"]
+    git["Git hosting + CI/CD<br/>[External System]<br/>Repositories, branches, pull requests; CI results act as gate evidence (ci_green, sbom_signed)"]
+    tracker["Issue tracker / PM<br/>[External System]<br/>Tasks and backlog via MCP upstream (planned)"]
+    design["Design tools<br/>[External System]<br/>Figma and similar via MCP upstream (planned)"]
+    deploy["Deploy targets + monitoring<br/>[External System]<br/>Environments and health signals (deploy_healthy gate evidence; monitoring feedback planned)"]
+    idp["Corporate IdP (SSO)<br/>[External System]<br/>v1 uses local users + JWT; OIDC/SSO is a planned extension"]
+    obs["Observability backends<br/>[External System]<br/>Jaeger always; Langfuse, Prometheus, Grafana in local-full (observability) profile"]
 
-    owner -->|"Uses the UI, confirms R3"| platform
-    reviewers -->|"Approve, review"| platform
-    kbsrc -->|"Knowledge ingest"| platform
-    platform -->|"HTTPS / API"| llm
-    platform -->|"Git clone / PR"| vcs
-    platform -->|"CI/CD / deploy"| ci
-    platform -->|"Backlog sync"| trackers
-    platform -->|"Figma API"| design
-    platform -->|"Research data"| res
+    admin -->|"Manages registry, approves gates (HTTPS, JWT)"| platform
+    operator -->|"Creates runs, monitors (HTTPS, JWT)"| platform
+    viewer -->|"Views runs, registry, approvals (HTTPS, JWT)"| platform
+    platform -->|"Chat completions (HTTPS, pinned model versions)"| llm
+    platform -->|"PRs, branches via MCP tools; CI evidence in"| git
+    platform -.->|"Tasks via MCP"| tracker
+    platform -.->|"Design artifacts via MCP"| design
+    deploy -->|"deploy_healthy evidence (monitoring feedback planned)"| platform
+    platform -.->|"Federated login (planned)"| idp
+    platform -->|"OTLP traces (API server today), /metrics"| obs
 
-    classDef person fill:#d5e8d4,stroke:#82b366,color:#333333
-    classDef system fill:#dae8fc,stroke:#6c8ebf,color:#333333
-    classDef external fill:#e1d5e7,stroke:#9673a6,color:#333333
-    class owner,reviewers person
-    class platform system
-    class kbsrc,res,llm,vcs,ci,trackers,design external
+    classDef planned stroke-dasharray: 5 5
+    class tracker,design,idp planned
 ```

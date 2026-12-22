@@ -9,6 +9,9 @@ A set of architecture diagrams in **Mermaid** format (`.md` files with fenced `m
 | `01-system-context.md` | Level 1 — Context | §4.1 | Platform and external systems |
 | `02-container-diagram.md` | Level 2 — Containers | §4.2 | Three planes and services |
 | `03-component-diagram-orchestrator.md` | Level 3 — Components | §8 | Internal structure of Orchestrator |
+| `04-component-diagram-worker.md` | Level 3 — Components | §8 | Worker orchestration and agent runtime |
+| `05-deployment-compose.md` | Deployment | §11.5 | Compose networks, profiles and sandbox isolation |
+
 
 ## Format convention (AaaC)
 
@@ -46,3 +49,4 @@ Open the `.md` file — GitHub renders Mermaid blocks natively.
 |---|---|---|
 | 1.0 | 2026-10-16 | Initial description |
 | 2.0 | 2026-12-15 | Format migration: draw.io → Mermaid (#202) |
+| 2.1 | 2026-12-22 | Ported C4 core diagrams: C4-1, C4-2 (absorbed), C4-3 worker, C4-4 (#217) |
