@@ -60,3 +60,5 @@ flowchart TB
     classDef planned stroke-dasharray: 5 5
     class sidx,knowledge,diagram,langfuse,prometheus,grafana planned
 ```
+
+Profiles are compose override files on top of `docker-compose.yml`.

@@ -26,7 +26,7 @@ flowchart TB
         sm["State machine contract<br/>[Go (statemachine)]<br/>Parse sdlc_transitions.json; Next(), Order(); validates commands"]
         hr["Handoff router + team resolver<br/>[Go (handoff)]<br/>Next receiver, reviewers, edge gates"]
         rstore["Runs store<br/>[Go, pgx]<br/>Guarded UPDATE with optimistic lock; stage / task runs"]
-        greg["Gate registry + evaluators<br/>[Go (gates)]<br/>11 gates: auto (facts), agent_review, human_approval"]
+        greg["Gate registry + evaluators<br/>[Go (gates)]<br/>11 gates: auto (facts), agent_review (P9), human_approval"]
         astore["Approvals store<br/>[Go, pgx]<br/>approvals table: create, poll, decide, expire"]
     end
 
@@ -86,3 +86,5 @@ flowchart TB
     classDef planned stroke-dasharray: 5 5
     class kb planned
 ```
+
+Reading the diagram: workflows call activities; activities use domain logic and stores; AgentStep runs the ReAct executor, which calls the LLM, Tool, Semantic and Knowledge services. BudgetGuard, loop detector and handoff validator are in-process guards (no LLM involved).

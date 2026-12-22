@@ -12,7 +12,6 @@ A set of architecture diagrams in **Mermaid** format (`.md` files with fenced `m
 | `04-component-diagram-worker.md` | Level 3 — Components | §8 | Worker orchestration and agent runtime |
 | `05-deployment-compose.md` | Deployment | §11.5 | Compose networks, profiles and sandbox isolation |
 
-
 ## Format convention (AaaC)
 
 1. Mermaid is the **only** format for diagrams in this directory (owner decision 2026-12-11).

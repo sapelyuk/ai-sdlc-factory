@@ -9,7 +9,7 @@ flowchart LR
     admin["Platform Admin / Owner<br/>[Person]<br/>Defines roles, teams, processes; approves R3 actions and quality gates"]
     operator["Operator<br/>[Person]<br/>Starts runs, monitors stages, handles escalations"]
     viewer["Viewer / Stakeholder<br/>[Person]<br/>Reads runs, registry, approvals, stage and task state"]
-    platform["ai-sdlc-factory<br/>[Software System]<br/>Agent teams execute Idea → Research → Requirements → Design → Architecture → Plan → Dev → Review → QA → Build → Release → Deploy → Monitoring; gates, budgets, audit and policies keep humans in control"]
+    platform["ai-sdlc-factory<br/>[Software System]<br/>Agent teams (roles, models, tools) execute Idea → Research → Requirements → Design → Architecture → Plan → Dev → Review → QA → Build → Release → Deploy → Monitoring; gates, budgets, audit and policies keep humans in control"]
     llm["LLM Providers<br/>[External System]<br/>Anthropic, OpenAI-compatible (OpenAI, Google, DeepSeek, Groq), Ollama (local / private)"]
     git["Git hosting + CI/CD<br/>[External System]<br/>Repositories, branches, pull requests; CI results act as gate evidence (ci_green, sbom_signed)"]
     tracker["Issue tracker / PM<br/>[External System]<br/>Tasks and backlog via MCP upstream (planned)"]
