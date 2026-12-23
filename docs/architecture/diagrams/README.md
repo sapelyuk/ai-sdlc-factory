@@ -11,6 +11,10 @@ A set of architecture diagrams in **Mermaid** format (`.md` files with fenced `m
 | `03-component-diagram-orchestrator.md` | Level 3 — Components | §8 | Internal structure of Orchestrator |
 | `04-component-diagram-worker.md` | Level 3 — Components | §8 | Worker orchestration and agent runtime |
 | `05-deployment-compose.md` | Deployment | §11.5 | Compose networks, profiles and sandbox isolation |
+| `06-component-diagram-tool-gateway.md` | Level 3 — Components | §8 | Tool Gateway (MCP server) |
+| `07-component-diagram-llm-gateway.md` | Level 3 — Components | §8 | LLM Gateway routing, providers and cost attribution |
+| `08-component-diagram-platform-api.md` | Level 3 — Components | §8 | Platform API, registry, runs, approvals and auth |
+| `09-component-diagram-sandbox-semantic.md` | Level 3 — Components | §8 | Sandbox Manager and Semantic Service |
 
 ## Format convention (AaaC)
 
@@ -49,3 +53,4 @@ Open the `.md` file — GitHub renders Mermaid blocks natively.
 | 1.0 | 2026-10-16 | Initial description |
 | 2.0 | 2026-12-15 | Format migration: draw.io → Mermaid (#202) |
 | 2.1 | 2026-12-22 | Ported C4 core diagrams: C4-1, C4-2 (absorbed), C4-3 worker, C4-4 (#217) |
+| 2.2 | 2026-12-23 | Ported C4 component diagrams: Tool Gateway, LLM Gateway, Platform API, Sandbox Manager + Semantic Service (#217) |
