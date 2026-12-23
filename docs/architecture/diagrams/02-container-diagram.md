@@ -2,69 +2,82 @@
 
 **ai-sdlc-factory — Container Diagram (C4 Level 2)**
 
-v1.2 | 16.10.2026 | Control Plane / Execution Plane / Data Plane
-
-Migrated from `02-container-diagram.drawio` to Mermaid (#202); diagram content unchanged.
+Control plane / execution plane / data plane. Absorbed `C4-2-containers.drawio` into the canonical diagram (#217), verified against code. Dashed border = stub / planned; dashed edge = stub, infra persistence or planned.
 
 ```mermaid
 flowchart TB
-    subgraph cp["Control Plane (Go)"]
-        ui["Web UI<br/>TypeScript, React<br/><br/>Team builder, run console, semantic browser"]
-        api["Platform API<br/>Go, chi/echo, OpenAPI 3.1<br/><br/>Single entry point, auth, validation"]
-        reg["Registry<br/>Go, PostgreSQL<br/><br/>Catalog of roles, teams, processes, JSON-Schema"]
-        pol["Policy & Approval<br/>OPA / Cedar<br/><br/>Policy-as-code, approval queues"]
-        iam["Auth, RBAC, Secrets<br/>Go + Vault<br/><br/>Roles: owner / admin / operator / viewer"]
-        sem["Semantic Service<br/>Go + PostgreSQL property graph<br/><br/>SLP + SLPr + AM, traversal, validation, export"]
+    user["Admin / Operator / Viewer<br/>[Person]<br/>Browser"]
+
+    subgraph cp["Control plane"]
+        ui["Web UI<br/>[TypeScript, React, nginx]<br/>Login, registry, runs board (approvals UI planned)"]
+        api["Platform API<br/>[Go, chi, OpenAPI 3.1 :8000]<br/>JWT, RBAC, registry, runs, approvals; starts workflows"]
+        sem["Semantic Service<br/>[Go :8010]<br/>Property graph (SLP, SLPr, AM), subgraph queries"]
+        kb["Knowledge Service<br/>[Go, stub]<br/>Hybrid search (planned); default :8000, worker config :8020"]
+        diag["Diagram Service<br/>[Go, stub]<br/>Diagram validation (planned)"]
+        sidx["Semantic Indexer<br/>[Go, stub]<br/>Embeddings, drift detection (planned)"]
     end
 
-    subgraph ep["Execution Plane (Go)"]
-        orc["Orchestrator<br/>Temporal (Go SDK)<br/><br/>Run → StageRun → TaskRun → AgentStep"]
-        rt["Agent Runtime<br/>Go on top of Temporal activities<br/><br/>Agent loop, context, semantic snapshot"]
-        gw["LLM Gateway<br/>Go; opt. LiteLLM backend<br/><br/>Profiles, fallback, accounting, tool calling"]
-        tg["Tool Gateway (MCP)<br/>Go, MCP servers<br/><br/>Tool registry, permissions, audit"]
-        sbx["Sandbox Manager<br/>Go + Docker/gVisor<br/><br/>Ephemeral environments, limits, isolation"]
-        diag["Diagram Service<br/>Go + structurizr-cli, mermaid-cli, plantuml-server<br/><br/>DSL rendering, publishing, self-correction"]
-        sidx["Semantic Indexer<br/>Go + tree-sitter<br/><br/>AST indexing, drift detection"]
+    subgraph ep["Execution plane"]
+        temporal["Temporal Server<br/>[temporalio 1.26 :7233]<br/>Durable workflows, timers, signals"]
+        worker["Worker<br/>[Go, Temporal worker]<br/>RunWorkflow, ChainWorkflow, TaskRunWorkflow, ReAct, gates, handoff"]
+        llmgw["LLM Gateway<br/>[Go :8040]<br/>Profiles, fallback, cooldown, cost accounting"]
+        toolgw["Tool Gateway<br/>[Go, mcp-go :8030]<br/>MCP server: RBAC, OPA, credentials, audit"]
+        sbxm["Sandbox Manager<br/>[Go :8060]<br/>Per-task isolated code execution"]
+        sbx["Sandbox containers<br/>[gVisor runsc, sandbox-net]<br/>non-root, read-only rootfs"]
+        opa["OPA<br/>[Policy engine]<br/>R0–R3 rego"]
+        vault["Vault<br/>[Secrets]<br/>Credential brokering"]
+        dsp["docker-socket-proxy<br/>[Proxy]<br/>Docker API default-deny"]
+        egress["egress-proxy<br/>[Squid]<br/>Allowlisted outbound only"]
     end
 
-    subgraph dp["Data Plane"]
-        pg[("PostgreSQL 18<br/>+ pgvector<br/><br/>Semantic graph, KB, artifacts,<br/>llm_logical_calls + llm_attempts")]
-        nats["NATS JetStream<br/><br/>Event bus, KV, Object Store"]
-        silo[("Silo (S3)<br/><br/>Artifacts, diagrams, logs, snapshots")]
-        kb["Knowledge Service<br/>Go, PG + pgvector<br/><br/>Ingest, hybrid search, versions, ACL"]
-        otel["OTel Collector<br/>+ Jaeger (always)<br/><br/>Run → Step traces, routing"]
-        lf["Langfuse<br/>[observability profile]<br/><br/>LLM tracing, evals, quality dashboards"]
-        prom["Prometheus + Grafana<br/>[observability profile]<br/><br/>Metrics, dashboards"]
+    subgraph dp["Data plane"]
+        pg[("PostgreSQL 18 + pgvector<br/>[Database]<br/>RLS by workspace; runs, registry, audit, cost, graph")]
+        nats["NATS JetStream<br/>[Message bus]<br/>Run events"]
+        redis[("Redis 7<br/>[Cache]<br/>Idempotency keys")]
+        silo[("Silo (S3)<br/>[Object store]<br/>KB documents")]
+        otel["OTel Collector → Jaeger<br/>[Observability]<br/>Langfuse / Prometheus / Grafana in local-full profile"]
     end
 
-    ui --> api
-    api --> orc
-    orc --> rt
-    rt --> gw
-    rt --> sbx
-    rt --> sem
-    diag --> kb
-    sidx --> sem
-    sem --> pg
-    kb --> pg
-    rt -.-> nats
-    rt -.-> otel
-    otel -.-> lf
+    llm["LLM Providers<br/>[External]<br/>Anthropic, OpenAI-compatible (OpenAI, Google, DeepSeek, Groq), Ollama"]
+    mcp["MCP upstream servers<br/>[External]<br/>Git, CI, tracker, design (optional MCP_UPSTREAMS)"]
+    hosts["Allowlisted hosts<br/>[External]<br/>git, package registries"]
 
-    classDef blue fill:#dae8fc,stroke:#6c8ebf,color:#333333
-    classDef yellow fill:#fff2cc,stroke:#d6b656,color:#333333
-    classDef green fill:#d5e8d4,stroke:#82b366,color:#333333
-    classDef red fill:#f8cecc,stroke:#b85450,color:#333333
-    classDef purple fill:#e1d5e7,stroke:#9673a6,color:#333333
-    classDef obs fill:#fff2cc,stroke:#d6b656,color:#333333,stroke-dasharray: 5 5
-    class ui,api,reg,orc,rt,gw blue
-    class pol,iam,tg,otel yellow
-    class sem,diag,sidx,kb green
-    class sbx,pg,silo red
-    class nats purple
-    class lf,prom obs
+    user -->|HTTPS| ui
+    ui -->|"REST / JSON, JWT"| api
+    api -->|"start workflow, signal transition"| temporal
+    worker -->|"poll queue"| temporal
+    worker -->|"POST /v1/llm/chat, X-Idempotency-Key"| llmgw
+    worker -->|"MCP tools/call"| toolgw
+    worker -->|"GET /v1/nodes?root&depth"| sem
+    worker -.->|"search top-5"| kb
+    worker -->|"run events"| nats
+    llmgw -->|"chat (HTTPS)"| llm
+    llmgw -->|"claim / complete"| redis
+    toolgw -->|"claim / complete"| redis
+    toolgw -->|"authorize"| opa
+    toolgw -->|"broker secrets"| vault
+    toolgw -->|"sandbox.exec"| sbxm
+    toolgw -->|"proxy upstream tools"| mcp
+    sbxm -->|"Docker API subset"| dsp
+    sbxm -->|"exec"| sbx
+    sbx -->|"HTTP(S) via proxy"| egress
+    egress -->|"allowlist only"| hosts
+    kb -.->|"documents"| silo
+    api -->|"SQL"| pg
+    worker -->|"SQL"| pg
+    llmgw -->|"cost rows"| pg
+    toolgw -->|"audit"| pg
+    sem -->|"graph"| pg
+    kb -.-> pg
+    diag -.-> pg
+    sidx -.-> pg
+    sbxm -.->|"workspace lookup"| pg
+    temporal -.->|"persistence"| pg
+    api -->|"OTLP traces, /metrics"| otel
+    worker -.->|"OTLP (planned)"| otel
 
-    style cp fill:#f5f5f5,stroke:#666666
-    style ep fill:#f5f5f5,stroke:#666666
-    style dp fill:#f5f5f5,stroke:#666666
+    classDef planned stroke-dasharray: 5 5
+    class kb,diag,sidx planned
 ```
+
+Cross-cutting notes: only the API server exports OTLP traces today; other Go services are not instrumented yet. Stub services (`knowledge`, `diagram`, `semantic-indexer`) do not write to PostgreSQL yet. Audit events from API, worker, Tool Gateway and Sandbox Manager share one hash-chained log. Redis idempotency is implemented in LLM Gateway and Tool Gateway, but compose does not pass `REDIS_URL` to them yet, so they fall back to `redis://localhost:6379/0` inside the container.
