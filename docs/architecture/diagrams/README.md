@@ -15,6 +15,10 @@ A set of architecture diagrams in **Mermaid** format (`.md` files with fenced `m
 | `07-component-diagram-llm-gateway.md` | Level 3 — Components | §8 | LLM Gateway routing, providers and cost attribution |
 | `08-component-diagram-platform-api.md` | Level 3 — Components | §8 | Platform API, registry, runs, approvals and auth |
 | `09-component-diagram-sandbox-semantic.md` | Level 3 — Components | §8 | Sandbox Manager and Semantic Service |
+| `10-layered-architecture.md` | Layered | §4 | Control, execution, policy & security, data and observability planes |
+| `11-er-data-model.md` | Data model (ER) | §7.1 | PostgreSQL tables by domain, key relations, RLS and audit hash chain |
+| `12-state-sdlc-state-machine.md` | State machine | §8 | 15 SDLC states, 15 transitions, initiators, gates and row writers |
+| `13-security-architecture.md` | Security | §10 | Trust zones, defence in depth and the R0–R3 authorization decision |
 
 ## Format convention (AaaC)
 
@@ -54,3 +58,4 @@ Open the `.md` file — GitHub renders Mermaid blocks natively.
 | 2.0 | 2026-12-15 | Format migration: draw.io → Mermaid (#202) |
 | 2.1 | 2026-12-22 | Ported C4 core diagrams: C4-1, C4-2 (absorbed), C4-3 worker, C4-4 (#217) |
 | 2.2 | 2026-12-23 | Ported C4 component diagrams: Tool Gateway, LLM Gateway, Platform API, Sandbox Manager + Semantic Service (#217) |
+| 2.3 | 2026-12-24 | Ported architecture diagrams: layered map, data model, SDLC state machine, security architecture (#217) |
