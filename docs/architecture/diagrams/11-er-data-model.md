@@ -2,7 +2,7 @@
 
 **ai-sdlc-factory — Data model (PostgreSQL): tables by domain and key relations**
 
-Source: `A02-data-model.drawio`, verified against `migrations/postgres/0001–0020` (#217). Tenant tables carry `workspace_id` and row-level security (`app.current_workspace_id`); `llm_model_profiles` and `model_health` are the global (non-workspace-scoped) catalog. Columns shown are the main ones.
+Source: `A02-data-model.drawio`, verified against `migrations/postgres/0001–0020` (#217). Tenant tables carry `workspace_id` and row-level security (`app.current_workspace_id`) except `llm_attempts`, which carries no `workspace_id`/RLS and is tenant-scoped through `llm_logical_calls`; `llm_model_profiles` and `model_health` are the global (non-workspace-scoped) catalog. Columns shown are the main ones.
 
 ```mermaid
 flowchart TB
@@ -63,4 +63,4 @@ flowchart TB
     t_sem_embeddings --> t_sem_nodes
 ```
 
-Cross-cutting rules: tenant tables carry `workspace_id` plus an RLS policy (`llm_model_profiles` and `model_health` are global); `runs.specs_snapshot` pins team, process and role versions (ADR-027 §6); `audit_log` is append-only with `hash = SHA-256(prev_hash ‖ fields)` and secrets redacted before hashing; `llm_logical_calls.total_* ≥ final_*` (retries); `runs.slp_version` exists but is never written; `llm_calls` is legacy and not written by current code.
+Cross-cutting rules: tenant tables carry `workspace_id` plus an RLS policy except `llm_attempts` (no `workspace_id`/RLS; tenant-scoped through `llm_logical_calls`); `llm_model_profiles` and `model_health` are global; `runs.specs_snapshot` pins team, process and role versions (ADR-027 §6); `audit_log` is append-only with `hash = SHA-256(prev_hash ‖ fields)` and secrets redacted before hashing; `llm_logical_calls.total_* ≥ final_*` (retries); `runs.slp_version` exists but is never written; `llm_calls` is legacy and not written by current code.

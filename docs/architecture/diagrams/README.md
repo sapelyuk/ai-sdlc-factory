@@ -41,7 +41,7 @@ Open the `.md` file — GitHub renders Mermaid blocks natively.
 
 `NN-<kind>-<subject>.md`
 - `NN` — sequential number (01, 02, ...)
-- `kind` ∈ {`context`, `container`, `component`, `sequence`, `deployment`, `er`}
+- `kind` ∈ {`context`, `container`, `component`, `sequence`, `deployment`, `er`, `layered`, `state`, `security`}
 
 ## Rules for working with diagrams
 

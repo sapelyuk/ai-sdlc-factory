@@ -15,7 +15,7 @@ flowchart TB
         end
         subgraph z2["Zone 2 — Agent runtime (no secrets, no network, no direct side effects)"]
             c1["1 Capability separation<br/>No single agent holds all of:<br/>private data · untrusted content ·<br/>outbound channel (lethal trifecta)"]
-            c2["2 Two-phase sanitize<br/>write-capable receiver first runs a<br/>read-only extraction step;<br/>framing; any tool call → abort"]
+            c2["2 Two-phase sanitize<br/>write-capable receiver first runs a<br/>read-only extraction step;<br/>&lt;untrusted_data&gt; framing; any tool call → abort"]
             c3["3 Runtime guards<br/>role allow-list · loop detector ·<br/>BudgetGuard · max steps / cost<br/>(no LLM in the guard)"]
             c4["4 Contracts<br/>JSON Schema handoff;<br/>incomplete → return to sender;<br/>specs_snapshot pins team/process/role versions"]
         end
@@ -31,7 +31,7 @@ flowchart TB
             c11["11 Docker API firewall<br/>docker-socket-proxy default-deny:<br/>only CONTAINERS + POST + EXEC + VERSION;<br/>no docker.sock in Sandbox Manager"]
             c12["12 Audit hash chain<br/>append-only SHA-256 chain,<br/>secrets redacted before hashing;<br/>verify endpoint"]
         end
-        ti["Tenant isolation: workspace_id + PostgreSQL RLS on every tenant table (global LLM catalog excepted) · JWT carries workspace and role (local users; OIDC/SSO planned, see 01) · registry versions immutable once approved"]
+        ti["Tenant isolation: workspace_id + PostgreSQL RLS on every tenant table (global LLM catalog and llm_attempts excepted; llm_attempts carries no workspace_id/RLS and is scoped via llm_logical_calls) · JWT carries workspace and role (local users; OIDC/SSO planned, see 01) · registry versions immutable once approved"]
     end
 
     subgraph authz["Tool Gateway authorization decision (OPA: autonomy.rego, risk_levels.rego)"]

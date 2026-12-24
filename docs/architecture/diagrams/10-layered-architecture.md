@@ -65,4 +65,4 @@ flowchart TB
     class kb,diag,sidx,langfuse,prometheus,grafana planned
 ```
 
-Cross-cutting notes: only the API server exports OTLP traces today; other Go services are not instrumented yet. Stub services (`knowledge`, `diagram`, `semantic-indexer`) do not write to PostgreSQL yet. `llm_model_profiles` and `model_health` are the only global (non-workspace-scoped) tables.
+Cross-cutting notes: only the API server exports OTLP traces today; other Go services are not instrumented yet. Stub services (`knowledge`, `diagram`, `semantic-indexer`) do not write to PostgreSQL yet. `llm_model_profiles` and `model_health` are the only global catalog tables.
