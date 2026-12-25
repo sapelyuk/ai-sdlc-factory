@@ -27,7 +27,7 @@ flowchart TB
             act6["GateCheck<br/>evaluate gate"]
             act7["ApprovalCreate / Poll / Expire / Decide<br/>approvals table"]
             act8["BudgetDailyCheck<br/>SUM llm_logical_calls.total_cost_usd (UTC day)"]
-            act9["PublishRunEvent<br/>NATS JetStream — registered; transition events are also published by UpdateRunStatus"]
+            act9["PublishRunEvent<br/>NATS JetStream — registered; not called by workflows — transition events are published by UpdateRunStatus"]
             outcome["UpdateRunOutcome / CleanupRun<br/>disconnected context · uncapped retries<br/>first-writer-wins (WHERE outcome = 'running') · open stage/task rows only"]
         end
     end

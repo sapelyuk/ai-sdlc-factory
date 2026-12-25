@@ -8,11 +8,11 @@ Source: `A06-handoff-context-budgets.drawio`, verified against `packages/contrac
 flowchart TB
     subgraph handoff["Handoff package (contract between agents)"]
         b3["goal<br/>what the receiver must achieve (required)"]
-        b4["context_refs<br/>URIs of artifacts, ≥ 1 (no copies of text)"]
-        b5["acceptance_criteria<br/>Given / When / Then, ≥ 1"]
-        b6["constraints<br/>non-functional and policy limits"]
-        b7["decisions_made<br/>ADR ids the receiver must not violate"]
-        b8["open_questions<br/>unresolved points to escalate"]
+        b4["context_refs[ ]<br/>URIs of artifacts, ≥ 1 (no copies of text)"]
+        b5["acceptance_criteria[ ]<br/>Given / When / Then, ≥ 1"]
+        b6["constraints[ ]<br/>non-functional and policy limits"]
+        b7["decisions_made[ ]<br/>ADR ids the receiver must not violate"]
+        b8["open_questions[ ]<br/>unresolved points to escalate"]
         b9["expected_output_schema<br/>JSON Schema of the result (required)"]
         b10["metadata (runtime header, not in the wire schema)<br/>source_agent_id · suggested_next_agent_id · chain_step · reviewed_by"]
         b11["Validation<br/>output: JSON Schema (handoff.schema.json, metadata stripped)<br/>incoming: completeness + URI schemes (sem | kb | git | artifact)<br/>incomplete → return-to-sender with diagnostics, no LLM call"]
@@ -39,4 +39,4 @@ flowchart TB
     classDef planned stroke-dasharray: 5 5
 ```
 
-Reading the diagram: the handoff package is the contract between agents — required `goal`, `context_refs`, `acceptance_criteria` and `expected_output_schema`, optional `constraints`, `decisions_made` and `open_questions` (`handoff.schema.json`, `additionalProperties: false`). `metadata` is a runtime routing header stamped by the worker (`HandoffMetadata`), not part of the wire schema. Write-capable receivers sanitize the incoming package in a read-only phase framed as `&lt;untrusted_data&gt;` before the normal ReAct loop. Context assembly never calls the LLM: the context builder fetches the semantic subgraph (depth 1, then depth 2 without duplicates) and knowledge hits (top 5), renders them in priority order under a 30,000-byte budget, and replaces a failed section with an `unavailable` marker. Budgets are enforced without LLM involvement: `BudgetGuard` (step/task), run/chain accumulators and the daily check; month budgets are planned, the kill switch is implemented (ADR-028 §5).
+Reading the diagram: the handoff package is the contract between agents — required `goal`, `context_refs`, `acceptance_criteria` and `expected_output_schema`, optional `constraints`, `decisions_made` and `open_questions` (`handoff.schema.json`, `additionalProperties: false`). `metadata` is a runtime routing header stamped by the worker (`HandoffMetadata`), not part of the wire schema. Write-capable receivers sanitize the incoming package in a read-only phase framed as `<untrusted_data>` before the normal ReAct loop. Context assembly never calls the LLM: the context builder fetches the semantic subgraph (depth 1, then depth 2 without duplicates) and knowledge hits (top 5), renders them in priority order under a 30,000-byte budget, and replaces a failed section with an `unavailable` marker. Budgets are enforced without LLM involvement: `BudgetGuard` (step/task), run/chain accumulators and the daily check; month budgets are planned, the kill switch is implemented (ADR-028 §5).

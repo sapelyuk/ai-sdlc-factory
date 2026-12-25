@@ -26,7 +26,7 @@ flowchart LR
     end
 
     subgraph repo["Repository map (monorepo)"]
-        t11["apps/ — api · worker · gateway-llm · tool-gateway · sandbox-manager · semantic (Go) · web (TypeScript) · knowledge, diagram, semantic-indexer (stubs)<br/>packages/ — contracts (openapi, proto, schemas, mcp-schemas, state-machine, events) · policy (rego) · ontology (slp) · sdk-go (audit, idempotency)<br/>catalog/roles/ — 9 role definitions (teams and processes live in the registry API/DB)<br/>migrations/postgres/ — 0001–0020 (up / down)<br/>deploy/compose/ — Docker Compose profiles, OTel / Prometheus / Postgres / Temporal configs; deploy/sandboxes/squid.conf; OPA policies in packages/policy<br/>docs/architecture/ — SYSTEM_DESIGN, ADR-001…028 + ADR-003b, SDLC_STATE_MACHINE, MCP_TOOLS, Mermaid diagrams<br/>Test footprint: ~23k LOC of production Go, 135 test files (unit + integration)"]
+        t11["apps/ — api · worker · gateway-llm · tool-gateway · sandbox-manager · semantic (Go) · web (TypeScript) · knowledge, diagram, semantic-indexer (stubs)<br/>packages/ — contracts (openapi, proto, schemas, mcp-schemas, state-machine, events) · policy (rego) · ontology (slp) · sdk-go (audit, idempotency)<br/>catalog/roles/ — 9 role definitions (teams and processes live in the registry API/DB)<br/>migrations/postgres/ — 0001–0020 (up / down)<br/>deploy/compose/ — Docker Compose profiles, OTel / Prometheus / Postgres / Temporal configs; deploy/sandboxes/squid.conf; OPA policies in packages/policy<br/>docs/architecture/ — SYSTEM_DESIGN, ADR-001…028 + ADR-003b, SDLC_STATE_MACHINE, MCP_TOOLS, Mermaid diagrams<br/>Test footprint: ~23k LOC of production Go, ~135 test files under apps/ and packages/ (unit + integration)"]
     end
 ```
 
